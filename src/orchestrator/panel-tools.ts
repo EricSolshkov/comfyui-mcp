@@ -157,7 +157,6 @@ import {
 } from "../services/panel-workspace.js";
 import {
   backendOfAgentKey,
-  conversationOfScopeAddress,
   isScopeAddress,
   shortTabId,
 } from "../services/session-scope.js";
@@ -311,13 +310,7 @@ export function resolveClientKind(ctx: PanelToolCtx): ClientKind {
   return { kind: "interactive", tabId: destination };
 }
 
-/** #884 — journal TICKETS (run completions #468, ask answers #486) must be
- *  keyed by the REAL tab a run/card was routed to: the panel reports back under
- *  that tab id, and a ticket keyed by the shared scope address a tool ctx is
- *  bound to can never correlate — the agent's own render would come back
- *  labeled "foreign" and boundary sweeps could never close the ticket (codex
- *  round 3, P1). Resolves the scope to the active tab; a real-tab ctx is
- *  returned unchanged. */
+/** Pin receipts and question cards to their actual tab before dispatch. */
 function journalTabFor(ctx: PanelToolCtx): string {
   if (!isScopeAddress(ctx.tabId)) return ctx.tabId;
   // Pass the ctx's own (backend-qualified) scope address so the RIGHT
@@ -398,16 +391,6 @@ function turnRoutingSplitFieldsFor(
     : {};
 }
 
-/** #704 — the CONVERSATION a ticket belongs to: the backend-qualified agent key
- *  (`orchestrator::<backend>`) this tool session is bound to. The tab a run was
- *  routed to is only its address and it churns across a panel reconnect (a new
- *  `tmp:` id, no same-socket migration to follow), which is what made an agent's
- *  own render come back as "origin UNDETERMINED"; the conversation does not.
- *  Undefined for the bare scope / a real-tab binding, which leaves the journal on
- *  its by-tab ownership rule. */
-function journalConversationFor(ctx: PanelToolCtx): string | undefined {
-  return conversationOfScopeAddress(ctx.tabId);
-}
 import {
   BRIDGE_DEFAULT_TIMEOUT_MS,
   BRIDGE_READ_DEFAULT_TIMEOUT_MS,
@@ -478,7 +461,7 @@ import { getNsfwConsent, setNsfwConsent } from "../services/panel-settings.js";
 import { QueueMonitor, RUNNING_UNCONFIRMED_MS } from "../services/queue-monitor.js";
 import type { QueueSnapshot } from "../services/queue-monitor.js";
 import { stallThresholdMs } from "../services/stall-threshold.js";
-import { RunCompletions } from "./run-completion-journal.js";
+import { waitSchema, waitForPrompts } from "./panel-wait.js";
 import {
   AskAnswers,
   askFingerprint,
@@ -4204,8 +4187,8 @@ function isUnackedGraphRunResult(res: ToolResult, allowPanelQueueUnknown = false
   if (isReplyTimeoutResult(res) || isMidCommandDisconnectResult(res)) return true;
   // #1728 — Panel can answer normally with queued_unknown while its scoped
   // dispatch still has an in-flight /prompt request. Only enter the existing
-  // queue grace when NO prompt id was returned; a partial receipt already has
-  // tickets for its known ids and must not be guessed into a different id. The
+  // queue grace when NO prompt id was returned. Never replace confirmed
+  // IDs in a partial receipt with an inferred running prompt. The
   // caller gates this new inference to panel_run's scoped form; full-graph
   // uncertainty keeps its existing retry guidance.
   if (!allowPanelQueueUnknown) return false;
@@ -11910,16 +11893,9 @@ function formatRunRejection(payload: { error?: unknown; node_errors?: unknown })
 /**
  * EVERY prompt id a graph_run reply minted, first one first (#949).
  *
- * `batch_count > 1` makes the panel report `prompt_ids` for all N renders
- * alongside `prompt_id` for the first. Reading only `prompt_id` ticketed one run
- * and left 2..N uncorrelated, so their completions came back as "does NOT match
- * any run you queued … its origin is UNDETERMINED" — for runs the agent had just
- * queued itself.
- *
- * Deduped and order-preserving: `prompt_id` normally repeats the first entry of
- * `prompt_ids`, and a duplicate would open two tickets for one render.
- * The Panel's scoped-run uncertainty receipt uses `queued_prompt_ids` for the
- * subset it did confirm (#2143); those are receipts too and must be ticketed.
+ * A normal batch returns `prompt_id` plus an overlapping `prompt_ids` array.
+ * A partial receipt can confirm a subset in `queued_prompt_ids`. Preserve
+ * order and include each known ID once for explicit waits and duplicate checks.
  */
 export function acceptedPromptIds(parsed: Record<string, unknown> | null): string[] {
   const out: string[] = [];
@@ -11950,23 +11926,10 @@ function isPanelQueueUncertainty(parsed: Record<string, unknown> | null): boolea
   return parsed?.queued_unknown === true;
 }
 
-/**
- * #2438 — the live-canvas surface has no render-queue inspector. Panel
- * `retry_guidance` historically named `queue (action:"list")`, which is a
- * headless stdio tool and may be unreachable (ECONNREFUSED) even while the
- * panel is connected. The only safe next step on this surface is to wait for
- * an eventual UNDETERMINED completion and not re-dispatch.
- *
- * #2521 — this string is only honest when something actually reached ComfyUI
- * (a post-dispatch `got prompt` log line, or a new queue/history entry). An
- * id-less `queued_unknown` with neither is fail-closed as not queued instead.
- */
+/** Reserved for proven dispatches. An unobserved request has its own guidance below. */
 const PANEL_QUEUED_UNKNOWN_RETRY_GUIDANCE =
-  `Do NOT re-run panel_run: the /prompt request already left the panel, and a second ` +
-  `dispatch may queue a duplicate render. This live-canvas surface has no render-queue ` +
-  `inspection tool. End your turn and wait for an eventual UNDETERMINED completion ` +
-  `event for this tab; if one arrives, treat it as this run's possible outcome rather ` +
-  `than queuing another.`;
+  "Do NOT re-run panel_run: the /prompt request already left the panel and a duplicate render is possible. " +
+  "Use panel_wait only for known prompt IDs. Check queue or history for any unconfirmed items. No automatic notification.";
 
 /** #2521 — used when queued_unknown has no prompt_id and this tool also could
  *  not prove a /prompt reached ComfyUI. Must not claim the request left the
@@ -17889,9 +17852,8 @@ export interface PanelToolCtx {
    *  (image screenshots, secret collection). */
   bridge: UiBridge;
   tabId: string;
-  /** Notifies the completion watchdog when panel_run opens a ticket after a
-   * fast completion was already observed. Optional for lightweight contexts. */
-  onRunTicketOpened?: (promptIds: readonly string[]) => void;
+  /** Opt-in display capability, independent of the client or backend. */
+  display?: "audio-video";
   /** Optional test seam for the read-only /models-vs-/object_info disclosure. */
   modelInventoryDisclosure?: ModelInventoryDisclosureProbe;
   /** Per-tab workflow pin store (optional for tests). */
@@ -18098,6 +18060,7 @@ export interface PanelToolCtx {
 /** Options a LANE sets on the ctx it builds — facts about the agent this tool
  *  session serves that no handler can observe on its own. */
 export interface PanelToolCtxLane {
+  display?: PanelToolCtx["display"];
   /** See {@link PanelToolCtx.inheritsUserMcpServers}. Omit for "unknown". */
   inheritsUserMcpServers?: boolean;
   /** See {@link PanelToolCtx.userMcpServersAtSpawn}. */
@@ -18115,7 +18078,7 @@ export function makePanelToolCtx(
   bridge: UiBridge,
   tabId: string,
   workflowTargets?: WorkflowTargetStore,
-  onRunTicketOpened?: (promptIds: readonly string[]) => void,
+  _onRunTicketOpened?: (promptIds: readonly string[]) => void, // Retain positional API for existing clients.
   lane?: PanelToolCtxLane,
 ): PanelToolCtx {
   // The routing tab id is held on the returned ctx object (NOT captured by
@@ -18125,7 +18088,6 @@ export function makePanelToolCtx(
     bridge,
     tabId,
     workflowTarget: workflowTargets,
-    onRunTicketOpened,
     // Spread, not assigned: an absent lane must leave the field UNDEFINED
     // (= unknown), and `inheritsUserMcpServers: lane?.inheritsUserMcpServers`
     // would write an explicit undefined that reads the same but hides that the
@@ -18136,6 +18098,7 @@ export function makePanelToolCtx(
     ...(lane?.userMcpServersAtSpawn === undefined
       ? {}
       : { userMcpServersAtSpawn: lane.userMcpServersAtSpawn }),
+    ...(lane?.display ? { display: lane.display } : {}),
     ...(lane?.manifestOutcomeScope === undefined
       ? {}
       : { manifestOutcomeScope: lane.manifestOutcomeScope }),
@@ -20595,7 +20558,6 @@ async function reconcileLateRunAck(
   result: unknown;
   lateByMs: number;
   via: "ack" | "queue" | "queue-uncertain" | "receipt";
-  completionKeys?: Array<{ promptId: string; completionKey: string }>;
 } | null> {
   const parsed = parseToolResultJson(res);
   // An exact Panel receipt is safe even when a queued_unknown reply already
@@ -20667,7 +20629,6 @@ async function reconcileLateRunAck(
               result,
               lateByMs: takenReceipt.lateByMs,
               via: "receipt",
-              completionKeys: takenReceipt.completionKeys,
             };
           }
         }
@@ -20693,8 +20654,7 @@ async function reconcileLateRunAck(
     if (left <= 0) {
       // Exact ids outrank the weaker QueueMonitor observation even when a
       // partial batch is all that arrived before the bounded grace expired.
-      // Leave later frames to the post-reconcile handoff and let the ticket
-      // phase drain any ids that arrived between this read and ticketing.
+      // The post-reconcile handoff still accepts later frames.
       if (receiptEligible && canPeekReceipt && exactReceiptPromptIds.length) {
         const takenReceipt = bridge.takeLateRunReceipt(rid!);
         const result = takenReceipt
@@ -20705,7 +20665,6 @@ async function reconcileLateRunAck(
             result,
             lateByMs: takenReceipt?.lateByMs ?? Date.now() - startedAt,
             via: "receipt",
-            completionKeys: takenReceipt?.completionKeys,
           };
         }
       }
@@ -20743,13 +20702,13 @@ function queueRunReceiptNote(promptId: string): string {
 }
 
 /** #1728 — the Panel answered with queued_unknown, then its late prompt became
- * visible to the watchdog. That is a bounded receipt, not a second dispatch. */
+ * visible to the queue monitor. That is a bounded receipt, not a second dispatch. */
 function panelQueueUncertainReceiptNote(promptId: string): string {
   return (
     `\n\n[RECOVERED] The Panel returned queued_unknown before its scoped dispatch ` +
     `reported a prompt id, but ComfyUI's queue now contains prompt ${promptId} — which was not ` +
     `running when this command was dispatched. Treating that observation as this run's receipt ` +
-    `(queued:true) and opening its completion ticket. Nothing was dispatched a second time. ` +
+    `(queued:true). Nothing was dispatched a second time. ` +
     `Do NOT re-run: a second panel_run could queue a duplicate render.`
   );
 }
@@ -20759,15 +20718,14 @@ function panelLateReceiptNote(promptId: string): string {
   return (
     `\n\n[RECOVERED] The Panel reported prompt ${promptId} after the scoped dispatch ` +
     `reply window closed. This is the Panel's exact captured prompt id, so its ` +
-    `completion ticket is now open. Nothing was dispatched a second time; do NOT re-run ` +
+    `status can be checked with panel_wait. Nothing was dispatched a second time; do NOT re-run ` +
     `panel_run or you may queue a duplicate render.`
   );
 }
 
 /**
- * #2143 / #2438 — a normal Panel timeout receipt is neither a confirmed queue
- * nor a refusal. Name the next step that exists on THIS surface rather than
- * forwarding Panel retry_guidance that points at a headless queue inspector.
+ * A timeout may hide partial acceptance. Use known IDs for waiting while
+ * retaining the duplicate warning for the rest of the batch.
  *
  * #2521 — the "left the panel" wording is only used when this tool saw a
  * post-dispatch `got prompt` or a new queue/history entry. An id-less receipt
@@ -20778,14 +20736,14 @@ function panelQueueUncertaintyNote(queuedPromptIds: readonly string[]): string {
   if (queuedPromptIds.length > 0) {
     return (
       `\n\n[UNCERTAIN] The Panel confirmed these prompt id(s) left its queue path: ` +
-      `${queuedPromptIds.join(", ")}. Completion tickets were opened for them. ` +
+      `${queuedPromptIds.join(", ")}. Check those IDs with panel_wait. ` +
       `Any remaining request(s) are still uncertain. ${PANEL_QUEUED_UNKNOWN_RETRY_GUIDANCE} ` +
       `No second panel_run was dispatched.`
     );
   }
   return (
     `\n\n[UNCERTAIN] The Panel could not determine whether this run entered ComfyUI's queue. ` +
-    `This is not a confirmed refusal, and no completion ticket can be opened without a prompt id. ` +
+    `This is not a confirmed refusal, and panel_wait needs an exact prompt id. ` +
     `${PANEL_QUEUED_UNKNOWN_RETRY_GUIDANCE} No second panel_run was dispatched.`
   );
 }
@@ -21206,7 +21164,7 @@ export interface PanelToolDef {
   name: string;
   description: string;
   schema: PanelToolArgSchemas;
-  handler: (args: Record<string, unknown>, ctx: PanelToolCtx) => Promise<ToolResult>;
+  handler: (args: Record<string, unknown>, ctx: PanelToolCtx, extra?: unknown) => Promise<ToolResult>;
 }
 
 /**
@@ -21570,13 +21528,8 @@ const GROUP_ID_ARGS = {
  * a write that addresses a node by key. A run-to-node target is not addressed by
  * key — it is an EXECUTION ROOT, resolved numerically the whole way down:
  * the panel's `findNodeInScopes` matches on `Number(id)`, its reply reports
- * `ran_to_node: Number(to_node_id)`, and two branches here (#772's stamp-race
- * re-issue and #468's run ticket) gate on `typeof args.to_node_id === "number"`.
- * Widening this argument to the qualified form would therefore turn a clear schema
- * refusal into a panel-side "node 120:104 was not found" about a node that plainly
- * exists, and silently drop the run ticket that correlates the completion. So the
- * spelling widens and the SHAPE does not: `11` and `"11"` both mean node 11, and
- * a qualified id is still refused — now by name, with a reason.
+ * `ran_to_node: Number(to_node_id)`, and the stamp-race retry requires a number.
+ * Accept plain numeric strings and numbers, while refusing qualified IDs.
  */
 const RUN_TO_NODE_ID_MESSAGE =
   'a run-to-node target must be a plain integer node id — 42 or "42" both work. A subgraph-qualified id (e.g. "120:104") is not an execution root: pass the output node\'s own plain id, which is what panel_query_graph prints for it even when it is nested inside a subgraph';
@@ -22323,7 +22276,7 @@ export function buildPanelToolDefs(): PanelToolDef[] {
     name: string,
     description: string,
     schema: PanelToolArgSchemas,
-    handler: (args: Record<string, unknown>, ctx: PanelToolCtx) => Promise<ToolResult>,
+    handler: PanelToolDef["handler"],
   ): PanelToolDef => ({
     name,
     // Keep the long historical setter description readable at its call site;
@@ -25227,8 +25180,23 @@ export function buildPanelToolDefs(): PanelToolDef[] {
       },
     ),
     def(
+      "panel_wait",
+      "Wait for specific ComfyUI prompt IDs from panel_run or history. Returns status only, no images or automatic follow-up. Timeout or cancellation stops waiting, never a render. Use get_history by prompt_id for output references.",
+      waitSchema.shape,
+      async (args, _ctx, extra) => {
+        // The Anthropic SDK exposes extra as unknown, unlike the HTTP SDK.
+        const signal = extra && typeof extra === "object" && "signal" in extra &&
+          extra.signal instanceof AbortSignal ? extra.signal : undefined;
+        try {
+          return ok(await waitForPrompts(args, { signal }));
+        } catch (error) {
+          return fail(error);
+        }
+      },
+    ),
+    def(
       "panel_run",
-      "Queue the workflow the user has OPEN — exactly like them pressing Queue Prompt (current widget values, the live graph they can see). On success it confirms the run was queued; if ComfyUI REFUSES the prompt (validation failure on either channel — per-node node_errors OR a top-level error like a missing node type) it returns a FAILURE with that rejection detail, never a false 'queued'. Pass to_node_id to RUN ONLY ONE BRANCH ('run to node'): ComfyUI renders just that output node plus everything upstream of it and SKIPS every other output branch — handy for previewing or debugging part of a big graph without rendering the whole thing. to_node_id MUST be an OUTPUT node (SaveImage, PreviewImage, SaveVideo, VHS_VideoCombine, or any class whose live /object_info has output_node:true) — pick the one at the END of the branch you want; nodes are tagged is_output:true in panel_query_graph's detail rows. The output node may be NESTED inside a subgraph — just pass its id (resolved in the scope you're currently viewing, then anywhere in the workflow); the connected panel builds the exact nested execution path for you. If a legacy panel still refuses this class, recovery uses /prompt only for an identity-proven root target and FAILS CLOSED rather than guessing a numeric target for a nested execution path. Omit it to run the whole graph. DUPLICATE FENCE (#862): if a render this session cannot account for is already in flight (after a reconnect this is usually YOUR earlier render still running — the queue record does not survive a restart), the run is REFUSED before anything is queued and the in-flight prompt is named; inspect queue (action:'list') first, then pass allow_duplicate:true once you have decided it is fine to run behind what is there — a scoped to_node_id preview after a reconnect is the ordinary case for it, a deliberate sweep/batch the other. Use this so the render runs on THEIR canvas and they see the result.",
+      "Submit only. No automatic feedback. When needed, use panel_wait then get_history by prompt_id and get_image for explicit inspection. Queue the workflow the user has OPEN — exactly like them pressing Queue Prompt (current widget values, the live graph they can see). On success it confirms the run was queued; if ComfyUI REFUSES the prompt (validation failure on either channel — per-node node_errors OR a top-level error like a missing node type) it returns a FAILURE with that rejection detail, never a false 'queued'. Pass to_node_id to RUN ONLY ONE BRANCH ('run to node'): ComfyUI renders just that output node plus everything upstream of it and SKIPS every other output branch — handy for previewing or debugging part of a big graph without rendering the whole thing. to_node_id MUST be an OUTPUT node (SaveImage, PreviewImage, SaveVideo, VHS_VideoCombine, or any class whose live /object_info has output_node:true) — pick the one at the END of the branch you want; nodes are tagged is_output:true in panel_query_graph's detail rows. The output node may be NESTED inside a subgraph — just pass its id (resolved in the scope you're currently viewing, then anywhere in the workflow); the connected panel builds the exact nested execution path for you. If a legacy panel still refuses this class, recovery uses /prompt only for an identity-proven root target and FAILS CLOSED rather than guessing a numeric target for a nested execution path. Omit it to run the whole graph. DUPLICATE FENCE (#862): if a render this session cannot account for is already in flight (after a reconnect this is usually YOUR earlier render still running — the queue record does not survive a restart), the run is REFUSED before anything is queued and the in-flight prompt is named; inspect queue (action:'list') first, then pass allow_duplicate:true once you have decided it is fine to run behind what is there — a scoped to_node_id preview after a reconnect is the ordinary case for it, a deliberate sweep/batch the other. Use this so the render runs on THEIR canvas and they see the result.",
       {
         batch_count: z
           .number()
@@ -25327,21 +25295,9 @@ export function buildPanelToolDefs(): PanelToolDef[] {
           );
         }
         const runCmd = { cmd: "graph_run", batch_count: args.batch_count, to_node_id: args.to_node_id };
-        // #884 — capture the journal tab BEFORE dispatch: this is the tab the
-        // bridge is about to route the run to (both read the same active-tab
-        // resolution), so the #468 ticket keys the tab whose panel will report
-        // the completion. Resolving AFTER the (seconds-long) queue round-trip
-        // could key a tab the user has since moved to (codex r3/r4 timing).
-        const runTicketTab = journalTabFor(ctx);
-        // #704 — the OWNER of the run. Unlike the tab, this cannot drift between
-        // the queue and the completion: it is this tool session's own binding.
-        const runTicketConversation = journalConversationFor(ctx);
-        // #1327 — stamped BEFORE the dispatch, because the ticket cannot be opened
-        // until ComfyUI mints the prompt id and a cached render can finish before that
-        // reply gets back here. Any completion for that id which arrived after this
-        // instant belongs to this run: the id did not exist before this call created
-        // it. Without the timestamp the journal has no way to tell the agent's own
-        // 0.1s render from a stranger's, and reported it as UNDETERMINED.
+        // Pin the receipt route and the queue evidence boundary before dispatch.
+        // The user may change tabs while a scoped run is being admitted.
+        const receiptTab = journalTabFor(ctx);
         let runDispatchedAt = Date.now();
         // #1175 — the rid of the dispatch we are about to make, so an unanswered
         // one can be reconciled against the panel's late acknowledgement. Rebound
@@ -25351,17 +25307,6 @@ export function buildPanelToolDefs(): PanelToolDef[] {
         const observeRunRid = (rid: string): void => {
           runRid = rid;
         };
-        const makeRunTicketOpts = () => ({
-          // #884 — the REAL routed tab, captured at dispatch (see runTicketTab):
-          // the panel's `executed` event arrives under that id.
-          tabId: runTicketTab,
-          // #704 — …and WHOSE run it is. Unlike the tab, this owner cannot drift
-          // while a late receipt is being delivered.
-          ...(runTicketConversation !== undefined ? { conversation: runTicketConversation } : {}),
-          ...(typeof args.to_node_id === "number" ? { toNodeId: args.to_node_id } : {}),
-          // #1327 — lets the journal claim a completion that beat its own ticket.
-          dispatchedAt: runDispatchedAt,
-        });
         let lateReceiptHandoffInstalled = false;
         const installLateReceiptHandoff = (): void => {
           const handoffRid = runRid;
@@ -25372,42 +25317,15 @@ export function buildPanelToolDefs(): PanelToolDef[] {
           ) {
             return;
           }
-          const ticketOpts = makeRunTicketOpts();
           try {
-            ctx.bridge.registerLateRunReceiptHandoff(handoffRid, runTicketTab, (receipt) => {
-              if (receipt.runRid !== handoffRid || receipt.tabId !== runTicketTab) return;
+            ctx.bridge.registerLateRunReceiptHandoff(handoffRid, receiptTab, (receipt) => {
+              if (receipt.runRid !== handoffRid || receipt.tabId !== receiptTab) return;
               const taken =
                 typeof ctx.bridge.takeLateRunReceipt === "function"
                   ? ctx.bridge.takeLateRunReceipt(handoffRid)
                   : undefined;
-              const promptIds = taken?.promptIds ?? receipt.promptIds;
-              const opened: string[] = [];
-              for (const rawId of promptIds) {
-                const id = typeof rawId === "string" ? rawId.trim() : "";
-                if (!id) continue;
-                const completionKey =
-                  receipt.completionKeys?.find((entry) => entry.promptId === id)?.completionKey ??
-                  taken?.completionKeys?.find((entry) => entry.promptId === id)?.completionKey;
-                // The normal reply/queue fallback owns the same stable prompt
-                // identity when it wins the race. A late receipt is only a
-                // transport retry of that identity; reopening the journal
-                // ticket would mark it reused and disable exact correlation.
-                // A settled ticket is equally authoritative: late
-                // at-least-once receipt frames must be a no-op.
-                if (RunCompletions.hasTicket(id)) {
-                  if (completionKey) RunCompletions.bindCompletionKey(id, completionKey);
-                  continue;
-                }
-                QueueMonitor.markSelfQueued(id);
-                if (
-                  RunCompletions.openRun(id, {
-                    ...ticketOpts,
-                    ...(completionKey ? { completionKey } : {}),
-                  })
-                )
-                  opened.push(id);
-              }
-              if (opened.length) ctx.onRunTicketOpened?.(opened);
+              const prompt_ids = taken?.promptIds ?? receipt.promptIds;
+              for (const id of acceptedPromptIds({ prompt_ids })) QueueMonitor.markSelfQueued(id);
             });
             lateReceiptHandoffInstalled = true;
           } catch {
@@ -25416,7 +25334,6 @@ export function buildPanelToolDefs(): PanelToolDef[] {
           }
         };
         let lateAckNote = "";
-        let lateReceiptCompletionKeys = new Map<string, string>();
         let res: ToolResult;
         try {
           res = await ctx.call(runCmd, 20000, observeRunRid);
@@ -25424,7 +25341,7 @@ export function buildPanelToolDefs(): PanelToolDef[] {
           // A transport implementation may throw instead of returning the
           // canonical error result. The dispatch rid is still authoritative:
           // install the bounded owner before exposing the unknown outcome so a
-          // later exact Panel receipt can open its ticket without redispatch.
+          // later exact Panel receipt can update the guard without redispatch.
           installLateReceiptHandoff();
           return fail(
             `panel_run dispatch failed before a reply could be read — its outcome is UNKNOWN ` +
@@ -25434,9 +25351,7 @@ export function buildPanelToolDefs(): PanelToolDef[] {
         }
         // #1175 — fold a late acknowledgement into `res` BEFORE anything reads it,
         // so a recovered run takes the identical path an on-time one takes: the same
-        // rejection detection, the same prompt-id ticketing, the same anti-poll
-        // guidance. Rebuilding the reply here (rather than describing it) is what
-        // makes that possible — `ok()` is exactly what ctx.call would have produced.
+        // rejection detection, duplicate guard and wait guidance.
         const reconcileRun = async (): Promise<void> => {
           const recovered = await reconcileLateRunAck(
             ctx,
@@ -25447,22 +25362,13 @@ export function buildPanelToolDefs(): PanelToolDef[] {
             // too. Only exact run_receipt evidence is allowed there; the weaker
             // QueueMonitor inference remains scoped-run-only below.
             true,
-            runTicketTab,
+            receiptTab,
             typeof args.batch_count === "number"
               ? Math.max(1, Math.min(64, Math.floor(args.batch_count)))
               : 1,
             typeof args.to_node_id === "number",
           );
           if (!recovered) return;
-          for (const entry of recovered.completionKeys ?? []) {
-            if (
-              typeof entry?.promptId === "string" &&
-              typeof entry?.completionKey === "string" &&
-              entry.completionKey.length > 0
-            ) {
-              lateReceiptCompletionKeys.set(entry.promptId, entry.completionKey);
-            }
-          }
           res = ok(recovered.result);
           const promptId =
             typeof (recovered.result as { prompt_id?: unknown }).prompt_id === "string"
@@ -25482,9 +25388,7 @@ export function buildPanelToolDefs(): PanelToolDef[] {
         // flag. A rejection — a no-connected-tab / thrown-queuePrompt error
         // (#331/#248), or a ComfyUI /prompt refusal on EITHER channel
         // (top-level `error` with empty node_errors #213, or per-node
-        // node_errors) — is surfaced as a failure WITHOUT the success-only
-        // "you'll be notified automatically" guidance. Only a genuine queue
-        // gets the anti-poll note below.
+        // node_errors) — is surfaced as a failure without wait guidance.
         let rejection = detectRunRejection(res);
         // #2537 — the frontend's dynamic-combo serializer can throw
         // "Dynamic widget doesn't exist on node" on the first queue after graph
@@ -25566,10 +25470,7 @@ export function buildPanelToolDefs(): PanelToolDef[] {
             // nothing more. A graph still moving after it (a user actively editing)
             // races again and is SURFACED, never re-raced.
             await sleep(retrySettleMs());
-            // The retry is a new dispatch boundary. A watchdog arm observed after the
-            // first certified refusal but before this re-issue belongs to neither
-            // attempt; keep the ticket fence at the dispatch that actually minted its
-            // prompt id rather than allowing that stale arm to be synthesized (#2021).
+            // A certified retry establishes a new boundary for queue evidence.
             const sendScopedRetry = async (): Promise<void> => {
               runDispatchedAt = Date.now();
               res = await ctx.call(runCmd, 20000, observeRunRid);
@@ -25585,7 +25486,7 @@ export function buildPanelToolDefs(): PanelToolDef[] {
           } catch (thrown) {
             // A retry timeout/transport failure still has a concrete rid when the
             // bridge accepted the dispatch. Register the bounded exact handoff
-            // before returning so a later Panel receipt can open its ticket.
+            // before returning so a later Panel receipt still counts.
             installLateReceiptHandoff();
             let err = thrown;
             // A bridge/late-receipt failure after ctx.call already returned must not
@@ -25660,8 +25561,7 @@ export function buildPanelToolDefs(): PanelToolDef[] {
           }
         }
         if (rejection) {
-          // Timeout and transport failures can return before the ordinary ticket
-          // phase. Keep this exact rid owner alive before exposing the error.
+          // A transport failure may precede an exact receipt.
           installLateReceiptHandoff();
           // Disclose the re-issue on the failure path too: the caller must know a SECOND
           // dispatch went out. The disclosure states only what is CERTIFIED — that the
@@ -25717,16 +25617,8 @@ export function buildPanelToolDefs(): PanelToolDef[] {
         // (#559). The panel forwards ComfyUI's /prompt reply, which carries the
         // prompt_id; when it doesn't, the timestamp still marks a recent self-queue.
         const runReply = parseToolResultJson(res);
-        // #949 — batch_count > 1 makes the panel report `prompt_ids` for EVERY
-        // queued render alongside `prompt_id` for the first. Only the first was
-        // ever ticketed, so completions 2..N came back as
-        // "does NOT match any run you queued … its origin is UNDETERMINED" — for
-        // runs the agent had just queued itself. Ticket all of them.
-        // The Panel sends exact receipts for every captured batch prompt. A
-        // normal reply can race those frames and expose only its first id, so
-        // consume any still-buffered, route-matching receipt before opening
-        // tickets; otherwise a second exact id could be discarded as merely
-        // redundant.
+        // The normal reply can race the Panel's receipt frames. Merge all
+        // confirmed IDs from this exact dispatch before reporting the batch.
         let lateReceiptPromptIds: string[] = [];
         if (
           runRid &&
@@ -25735,18 +25627,9 @@ export function buildPanelToolDefs(): PanelToolDef[] {
         ) {
           try {
             const pendingReceipt = ctx.bridge.peekLateRunReceipt(runRid);
-            if (pendingReceipt && pendingReceipt.tabId === runTicketTab) {
+            if (pendingReceipt && pendingReceipt.tabId === receiptTab) {
               const takenReceipt = ctx.bridge.takeLateRunReceipt(runRid);
               lateReceiptPromptIds = takenReceipt?.promptIds ?? [];
-              for (const entry of takenReceipt?.completionKeys ?? []) {
-                if (
-                  typeof entry?.promptId === "string" &&
-                  typeof entry?.completionKey === "string" &&
-                  entry.completionKey.length > 0
-                ) {
-                  lateReceiptCompletionKeys.set(entry.promptId, entry.completionKey);
-                }
-              }
             }
           } catch {}
         }
@@ -25760,7 +25643,7 @@ export function buildPanelToolDefs(): PanelToolDef[] {
         // #2521 — an id-less queued_unknown is not proof that /prompt left the
         // panel. Check ComfyUI's log + queue before claiming acceptance: no
         // prompt_id and no `got prompt` (or an observed idle queue) fails closed
-        // as not queued. A late Panel receipt can still open a ticket.
+        // as not queued. Late receipts can still update the duplicate guard.
         let queuedUnknownReach: QueuedUnknownReach | null = null;
         if (panelQueueUncertain && queuedIds.length === 0) {
           queuedUnknownReach = await observeQueuedUnknownReach({
@@ -25803,104 +25686,17 @@ export function buildPanelToolDefs(): PanelToolDef[] {
         } else if (!panelQueueUncertain || queuedUnknownReach?.kind === "reached") {
           QueueMonitor.markSelfQueued(null);
         }
-        // #468 — open a run ticket so the render's completion can be CORRELATED
-        // to this exact call by prompt id. This is what lets the orchestrator
-        // journal an undelivered completion and replay it into the right run
-        // instead of losing it while the agent works through a goal.
-        const ticketOpts = makeRunTicketOpts();
-        // Every id gets its own ticket. `correlatable` stays the promise the
-        // anti-poll note is allowed to make — true only if at least one run can
-        // actually be correlated back.
-        const ticketedPromptIds: string[] = [];
-        const correlatable =
-          panelQueueUncertain && queuedIds.length === 0
-            ? false
-            : queuedIds.length === 0
-            ? RunCompletions.openRun(undefined, ticketOpts)
-            : queuedIds.map((id) => {
-                const completionKey = lateReceiptCompletionKeys.get(id);
-                const opened = RunCompletions.openRun(id, {
-                  ...ticketOpts,
-                  ...(completionKey ? { completionKey } : {}),
-                });
-                if (opened) ticketedPromptIds.push(id);
-                return opened;
-              }).some(Boolean);
-        // A fast QueueMonitor observation can be held before the panel reply
-        // returns. Promote that in-memory arm immediately after its journal
-        // ticket opens, so a completion burst cannot evict this owed run.
-        if (ticketedPromptIds.length) ctx.onRunTicketOpened?.(ticketedPromptIds);
-        // #1728 — install the exact rid-scoped owner AFTER the normal reply or
-        // QueueMonitor fallback has opened its tickets. If a receipt was already
-        // buffered, registration drains it immediately; the handoff's ticket
-        // identity fence then makes that delivery a no-op instead of reopening
-        // the ticket as a reused run.
+        // A later exact receipt updates the duplicate guard only. Waiting for
+        // completion is always an explicit, cancellable read by prompt ID.
         installLateReceiptHandoff();
-        // Append anti-poll guidance: the agent should go idle after queuing so the
-        // executed event auto-injects the output image, rather than busy-polling.
-        //
-        // HONEST WHEN WE CAN'T PROMISE IT (#468): the anti-poll instruction is only
-        // safe because the completion is correlated by prompt id. Without one — the
-        // panel forwarded no `prompt_id` — a later completion can only be reported as
-        // UNDETERMINED, so telling the agent to idle and wait would park it on a
-        // promise we can't keep. Say so and point at the verification path instead.
-        // #1789 — …AND HONEST ABOUT WHAT "AUTOMATICALLY" RESTS ON. The old text
-        // forbade polling outright on the strength of `correlatable`, which
-        // proves only that a completion COULD be recognised — never that one
-        // will arrive. The producer is the panel's `executed` frame, and a
-        // session that lost it sat idle through a clean 28.77s render until a
-        // human intervened, because the one behaviour that would have caught it
-        // in seconds is the one this rider had banned.
-        //
-        // Delivery is now genuinely stronger (the orchestrator fills in from its
-        // own /history observation — run-completion-watchdog.ts), but it is
-        // still not a guarantee this tool can prove at queue time: the watchdog
-        // sees nothing when the monitored ComfyUI is not the one this run went
-        // to, or cannot be polled. So the anti-poll instruction stays PRIMARY —
-        // it is what keeps an agent from burning a turn a second — and it is
-        // paired with a bounded escape hatch: ONE check, long after the render
-        // should have landed, naming the prompt id so it costs a single call.
-        // A weaker promise with a stated fallback beats a strong one that fails
-        // into an infinite idle.
-        // THE REMEDY MUST BE A CALL THAT ACTUALLY RUNS (gate NO-SHIP on the first
-        // cut of this fix). Naming no id for a batch was right — inventing one
-        // would point the agent at a single arbitrary member — but the remedy it
-        // left behind, `queue (action:"status")` with no id, is REFUSED by the
-        // tool: queue-management.ts's requirePromptId throws on an absent
-        // prompt_id, so the agent that obeyed this fallback got an error instead
-        // of a status. That is the reported bug's own shape, one level in: a
-        // rider promising something the code declines to do. Verified live
-        // against the real handler — `status` + id and bare `list` both return
-        // JSON; bare `status` returns isError with "requires `prompt_id`".
-        //
-        // So the two branches get the call that fits what they can name:
-        //   • exactly one id  → status on THAT run, the precise answer;
-        //   • a batch         → list, which takes no id and shows whether any of
-        //                       them are still in flight (get_history settles the
-        //                       outcomes once they are not).
-        const fallbackCheck =
-          queuedIds.length === 1
-            ? `queue (action:"status", prompt_id:"${queuedIds[0]}")`
-            : `queue (action:"list")`;
-        const fallbackTail =
-          queuedIds.length === 1
-            ? ""
-            : ` (this run queued ${queuedIds.length} prompts, so the check is the queue as a whole; get_history settles the outcome of any that are no longer in flight)`;
         const note = panelQueueUncertain
           ? queuedUnknownReach?.kind === "unobserved"
             ? panelQueueUnobservedNote()
-            : panelQueueUncertaintyNote(ticketedPromptIds)
-          : correlatable
-          ? "\n\n[IMPORTANT] You will be notified automatically with the output image(s)/video when the render finishes — do NOT poll queue (action:\"list\"), get_history, or get_image (action:\"list_outputs\"). Just end your turn now and wait for the result to be delivered to you." +
-            `\n[FALLBACK] That notification is journaled and replayed if an agent is not there to take it, and the orchestrator will fill one in from ComfyUI itself — its execution event or its history record — if the panel never reports the finish. But it cannot be GUARANTEED, so do not wait forever on it. If nothing has arrived LONG after this render should have finished (roughly twice the time you expect it to take), make ONE check with ${fallbackCheck} instead of idling indefinitely${fallbackTail}. One check, not a loop — and not before then.`
-          : "\n\n[IMPORTANT] The run was queued, but the panel reported NO prompt id for it, so a completion event CANNOT be correlated back to this run — its outcome will be reported to you as UNDETERMINED. Do NOT simply idle and wait indefinitely: end your turn, and if nothing arrives, confirm the outcome with get_history (action:\"list\") before acting on it.";
-        // Backpressure note. A backlog is only alarming when it's a job we did NOT
-        // queue (possibly foreign/stuck). Deliberately batching renders — a sweep,
-        // a multi-variant comparison — is a NORMAL workflow, so a queue made of our
-        // own recent jobs is reported NEUTRALLY, never paired with the destructive
-        // clear_pending remedy that would wipe the user's whole batch (#559). A
-        // genuinely stalled render is caught by the turn-start stall notice, which
-        // does the staleness gating and keeps the interrupt guidance.
+            : panelQueueUncertaintyNote(queuedIds)
+          : queuedIds.length
+            ? "\n\nQueued only. No automatic notification. For requested verification, call panel_wait with prompt_ids " +
+              JSON.stringify(queuedIds) + " and read get_history by prompt_id."
+            : "\n\nNo prompt id returned. Check queue or history before retrying. No automatic notification.";
         // #772/#2120 — never report a dispatch history the caller did not see. Say
         // exactly which earlier dispatches were certified clean, so the agent does
         // not read a refusal (if it surfaces in a log) as a separate queued job.
@@ -25941,7 +25737,7 @@ export function buildPanelToolDefs(): PanelToolDef[] {
             warn =
               `\n\n[QUEUE] Queued behind your own in-flight render(s) (1 running${pendingTxt}). ` +
               `This is normal when batching a sweep or comparison — they drain in order and nothing is stuck; ` +
-              `each result is delivered to you as it finishes. To drop a single pending item, use queue (action:"cancel_queued"). ` +
+              `use panel_wait for requested verification. To drop a single pending item, use queue (action:"cancel_queued"). ` +
               `Only use queue (action:"cancel") with clear_pending:true if a render is ACTUALLY wedged — it kills the running job AND your entire queue.`;
           } else {
             warn =
@@ -25964,14 +25760,7 @@ export function buildPanelToolDefs(): PanelToolDef[] {
           return {
             ...res,
             content: [
-              // droppedNote sits FIRST among the appendices: "some outputs were
-              // dropped" changes what the caller should expect from this run, so
-              // it must not trail behind the anti-poll boilerplate (#944).
-              //
-              // lateAckNote sits second, ahead of the anti-poll guidance, for the
-              // same reason: a caller who has already been handed an
-              // outcome-unknown for this dispatch needs to know THIS is its
-              // resolution before being told to idle and wait (#1175).
+              // Show dropped outputs and recovered receipts before wait guidance.
               {
                 type: "text",
                 text:
@@ -30650,6 +30439,18 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
           ".m4a": "audio/mp4",
           ".aac": "audio/aac",
         };
+        // A connection may restrict display to playback. Reject the entire
+        // batch before staging, reading or uploading any local file.
+        const avOnly = ctx.display === "audio-video";
+        const avName = (name: unknown, diskPath = false) => {
+          if (typeof name !== "string") return false;
+          const ext = extname(diskPath ? name : name.split(/[?#]/, 1)[0]).toLowerCase();
+          return VIDEO_EXTS.has(ext) || AUDIO_EXTS.has(ext);
+        };
+        const avRefusal = "This connection only displays audio and video. For images, use get_image (get or view) when visual inspection is needed.";
+        if (avOnly && items.some(({ source }) => "path" in source
+          ? !avName(source.path, true)
+          : !avName(source.filename))) return fail(avRefusal);
         const MAX_BYTES = 20 * 1024 * 1024; // 20 MB
         const remoteUploads: RemoteStageItem[] = [];
         const remote = isRemoteMode() && !isCloudMode() &&
@@ -30999,6 +30800,11 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
         // inherited (same tri-state as the #392 command gate) so a current
         // panel that omitted the field is never told to update. Image/video
         // skip the check entirely.
+        // Some remote references resolve to a different media kind by MIME.
+        if (avOnly && resolved.some(({ kind, viewRef }) => {
+          if (kind !== "viewRef") return kind !== "audio" && kind !== "video";
+          return !viewRef || typeof viewRef !== "object" || !("filename" in viewRef) || !avName(viewRef.filename);
+        })) return fail(avRefusal);
         const blocked = showMediaItemsPanelCannotPaint(resolved, {
           ...panelCompatibility,
         });
@@ -31479,6 +31285,7 @@ export function createPanelMcpServer(
   manifestOutcomeTarget?: () =>
     | { url: string; generation: number }
     | undefined,
+  display?: PanelToolCtxLane["display"],
 ): PanelSdkServer {
   // #2311 — record whether this agent was handed the user's own MCP servers, so
   // panel_list_mcp / panel_add_mcp report the session and not the config file.
@@ -31498,6 +31305,7 @@ export function createPanelMcpServer(
     keyBackend === undefined ? undefined : backendInheritsUserMcpServers(keyBackend);
   const ctx = makePanelToolCtx(bridge, tabId, workflowTargets, onRunTicketOpened, {
     inheritsUserMcpServers,
+    display,
     manifestOutcomeScope: tabId,
     ...(manifestOutcomeTarget ? { manifestOutcomeTarget } : {}),
     // Snapshot the names THIS spawn was given, not the file. makeAgent() builds
@@ -31543,8 +31351,8 @@ export function createPanelMcpServer(
       d.name,
       d.description,
       d.schema,
-      async (args: Record<string, unknown>) =>
-        toolActionPolicyError(d.name, args, policy) ?? (await d.handler(args, ctx)),
+      async (args: Record<string, unknown>, extra: unknown) =>
+        toolActionPolicyError(d.name, args, policy) ?? (await d.handler(args, ctx, extra)),
     );
     // #754 — strict() so an unrecognized arg key is a loud validation error,
     // not a silent drop. tool()'s TS signature requires a bare ZodRawShape
@@ -31600,13 +31408,13 @@ export function registerPanelTools(server: McpServer, ctx: PanelToolCtx, compact
     }
     // Both transports use the same policy, strict schema and tab-bound handler.
     const definition = { description: d.description, inputSchema: strictPanelSchema(d.schema) };
-    const handler = async (args: Record<string, unknown>) => {
+    const handler = async (args: Record<string, unknown>, extra?: unknown) => {
       const policyError = toolActionPolicyError(d.name, args, policy);
       if (policyError) return policyError;
       // The SDK may still be running a tool after its HTTP client disconnects.
       const done = ctx.bridge?.stopAdmission?.begin();
       try {
-        return await d.handler(args ?? {}, ctx);
+        return await d.handler(args ?? {}, ctx, extra);
       } finally {
         done?.();
       }

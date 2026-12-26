@@ -71,6 +71,7 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
 interface PanelRoute {
   profile: "agent" | "observer-v1";
   tabId: string;
+  display?: "audio-video";
   sessionKey: string;
 }
 
@@ -84,7 +85,12 @@ function panelRoute(url: string | undefined): PanelRoute | null {
   // Reserve the profile namespace. A malformed version or encoded alias
   // must never turn an observer endpoint into a full-control tab ID.
   if (profile === "agent" && /^[\/\\\s]*panel-agent(?:[-/%]|$)/i.test(tabId)) return null;
-  return { profile, tabId, sessionKey: JSON.stringify([profile, tabId]) };
+  // A connection can opt out of displaying images. Bind the display
+  // contract to its MCP session, including reconnects on the same tab.
+  const query = new URLSearchParams((url ?? "").split("?").slice(1).join("?"));
+  const display = profile === "agent" && query.getAll("display").includes("audio-video")
+    ? "audio-video" : undefined;
+  return { profile, tabId, display, sessionKey: JSON.stringify([profile, tabId, display]) };
 }
 
 /**
@@ -113,7 +119,7 @@ export function startPanelMcpHttpServer(
   // arrive. Kept in sync at `listen`, before any of those readers can run.
   let boundPort = port;
 
-  const newSession = async ({ profile, tabId, sessionKey }: PanelRoute): Promise<Session> => {
+  const newSession = async ({ profile, tabId, display, sessionKey }: PanelRoute): Promise<Session> => {
     const server = new McpServer(
       { name: profile === "agent" ? "comfyui-panel" : "comfyui-panel-observer-v1", version: "1.0.0" },
       // #1747 — live-canvas flows only. Different audience from the stdio
@@ -144,6 +150,7 @@ export function startPanelMcpHttpServer(
       registerPanelTools(
         server,
         makePanelToolCtx(bridge, tabId, workflowTargets, onRunTicketOpened, {
+          display,
           inheritsUserMcpServers: false,
           manifestOutcomeScope: manifestOutcomeScopeForTab?.(tabId),
           ...(manifestOutcomeTarget ? { manifestOutcomeTarget } : {}),

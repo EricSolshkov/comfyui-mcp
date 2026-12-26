@@ -9,6 +9,7 @@
 
 import type { ImageRef, UsageStatus } from "./panel-agent.js";
 import type { AudioRef } from "./audio-attachment.js";
+import type { AcceptedImages, ImageCall } from "./tool-image-preview.js";
 
 export type BackendId =
   | "claude"
@@ -152,7 +153,9 @@ export type AgentEvent = (
   /** A committed assistant message, including pre-tool progress; `uuid` is the rewind anchor.
    *  `id` matches the streamed preview; `usage` is that response's prompt usage. */
   | { type: "assistant"; text: string; uuid?: string; id?: string; usage?: AssistantUsage }
-  | { type: "tool_call"; name: string; phase: "start" | "end"; detail?: unknown; callId?:string; elapsedMs?:number; ok?:boolean }
+  | { type: "tool_call"; name: string; phase: "start" | "end"; detail?: unknown; callId?:string; action?: ImageCall["action"]; elapsedMs?:number; ok?:boolean }
+  /** Successfully accepted get_image inputs. These bytes are only for the originating panel. */
+  | AcceptedImages
   /** A turn completed. `contextWindow`/`costUsd`/`subtype` are provider extras. */
   | {
       type: "result";

@@ -41,6 +41,7 @@ import {
 } from "./preview-budget.js";
 import type { SessionStore } from "./session-store.js";
 import type { AgentBackend, AgentEvent, AssistantUsage, NeutralTurn } from "./agent-backend.js";
+import { startPreviewTurn, type PreviewOrigin, type PreviewTurn } from "./tool-image-preview.js";
 import { type AudioRef, dedupeAudioRefs, noAudioPartText } from "./audio-attachment.js";
 import { runErrorNotice } from "./cli-remedy.js";
 import { recoveredRun, recoverySummary, type RecoveredRun, type RecoveryFrame } from "./recovered-run-summary.js";
@@ -290,6 +291,7 @@ export interface QueueItem {
   /** Audio attachments this item is carrying (#790). */
   audio?: AudioRef[];
   mid?: string;
+  previewOrigin?: PreviewOrigin;
   /** Run-completion journal tokens this item is carrying (#468). */
   eventTokens?: string[];
   /** True when this item is NOTHING BUT an injected panel event — its whole text
@@ -318,6 +320,7 @@ export interface QueueItem {
 /** The turn currently in flight, captured at dispatch so an interrupt or a
  *  mid-turn crash can re-queue it. */
 export interface InFlightTurn {
+  preview?: PreviewTurn;
   text: string;
   images?: ImageRef[];
   /** Audio attachments this turn is carrying (#790). */
@@ -642,6 +645,7 @@ export class PanelAgent {
       images?: ImageRef[];
       audio?: AudioRef[];
       mid?: string;
+      previewOrigin?: PreviewOrigin;
       eventTokens?: string[];
       /** Re-delivery of an injected panel event (#468). MUST be preserved by every
        *  carry-over path: an item that loses this marker is a completion the
@@ -657,6 +661,7 @@ export class PanelAgent {
       images: opts?.images,
       audio: opts?.audio,
       mid: opts?.mid,
+      previewOrigin: opts?.previewOrigin,
       ...(opts?.completionOnly ? { completionOnly: true } : {}),
       ...(opts?.recovery ? { recovery: opts.recovery } : {}),
       ...(opts?.eventTokens?.length ? { eventTokens: [...opts.eventTokens] } : {}),
@@ -1844,6 +1849,7 @@ export class PanelAgent {
       }
       this.turnEventTokens = carriedTokens;
       this.inFlight = {
+        preview: startPreviewTurn(batch, this.tabId, this.currentTurnMarker + 1),
         text,
         ...(images.length ? { images } : {}),
         ...(audio.length ? { audio } : {}),
@@ -2360,7 +2366,11 @@ export class PanelAgent {
         }
         break;
       }
+      case "tool_image_accepted":
+        this.inFlight?.preview?.(ev, this.sessionId);
+        break;
       case "tool_call": {
+        this.inFlight?.preview?.(ev, this.sessionId);
         // Tool visibility — surface the agent's actions (a canvas-less mobile
         // client otherwise sees only a spinner between reply bubbles). Only the
         // START phase is forwarded as a compact activity line.
@@ -3492,6 +3502,7 @@ export class PanelAgentManager {
         // with nothing anywhere saying the audio went missing.
         audio: item.audio,
         mid: item.mid,
+        previewOrigin: item.previewOrigin,
         // #468 — carry the run-completion tokens over so the replacement agent
         // acks the completion it inherited (rather than the journal replaying it
         // as a second copy), AND the completionOnly marker with them: an item
@@ -3624,6 +3635,7 @@ export class PanelAgentManager {
           images: item.images,
           audio: item.audio, // #790 — see restartAgentResume: never re-deliver an audio turn as text-only
           mid: item.mid,
+          previewOrigin: item.previewOrigin,
           // #468 — preserve the completionOnly marker across EVERY re-delivery.
           // A second consecutive failed start would otherwise return this item to
           // held mail unmarked, making its text un-removable by a later detach.
@@ -3845,7 +3857,7 @@ export class PanelAgentManager {
   send(
     tabId: string,
     text: string,
-    meta?: { title?: string; images?: ImageRef[]; audio?: AudioRef[]; mid?: string },
+    meta?: { title?: string; images?: ImageRef[]; audio?: AudioRef[]; mid?: string; previewOrigin?: PreviewOrigin },
   ): void {
     let agent = this.agents.get(tabId);
     if (agent?.isStopped) {
@@ -3881,7 +3893,7 @@ export class PanelAgentManager {
       this.pendingResume.delete(tabId);
       agent = this.spawn(tabId, resume);
     }
-    agent.send(text, { title: meta?.title, images: meta?.images, audio: meta?.audio, mid: meta?.mid });
+    agent.send(text, { title: meta?.title, images: meta?.images, audio: meta?.audio, mid: meta?.mid, previewOrigin: meta?.previewOrigin });
   }
 
   /**

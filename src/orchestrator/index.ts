@@ -305,28 +305,12 @@ import { DshBackend } from "./dsh-backend.js";
 import { turnErrorMessage as dshErrorMessage } from "./dsh-errors.js";
 import { readComfyuiCrashLog, formatCrashNote, formatNoCrashSignatureNote } from "../services/crash-log.js";
 import { QueueMonitor } from "../services/queue-monitor.js";
-import { formatQueueNote } from "./queue-note.js";
 import {
   liveStallSecondsValue,
   setLiveStallSeconds,
-  stallThresholdMs,
 } from "../services/stall-threshold.js";
-import {
-  RunCompletions,
-  describe as describeCorrelation,
-  type CompletionPayload,
-} from "./run-completion-journal.js";
-import { buildCompletionReceipt, canonicalPromptId } from "./completion-receipt.js";
-import {
-  RunCompletionIdempotencyFence,
-  scheduleRunCompletion,
-} from "./run-completion-idempotency.js";
-import {
-  createRunCompletionWatchdog,
-  resolveHistoryCompletion,
-  resolveHistoryCompletionStatus,
-  type RunCompletionWatchdog,
-} from "./run-completion-watchdog.js";
+import { previewOrigin } from "./tool-image-preview.js";
+import { consumeRenderEvent, DISPLAY_GUIDANCE, OBSERVATION_GUIDANCE, SUBMISSION_GUIDANCE } from "./render-observation.js";
 import { AskAnswers, preview as previewQuestion } from "./ask-answer-journal.js";
 import { initRunpodWatcher, getRunpodWatcher, type RunpodStatusFrame, type RunpodAlertFrame } from "../services/runpod-watch.js";
 import { getPod } from "../services/runpod-client.js";
@@ -407,9 +391,7 @@ CRITICAL — never destroy the user's work. A "new workflow", a "fresh canvas", 
 
 INSPECT NODE MODES BEFORE YOU RUN. After loading a pack/template/workflow — and before any panel_run — check node modes (panel_graph_outline marks [bypass]/[mute]). Packs and expert graphs ship with switches where the path you want is often BYPASSED or MUTED by default. Never assume a route is active: set the wanted node 'active' and the unwanted one 'bypass'/'mute' with panel_set_node_mode BEFORE running. A stale mode is a top cause of renders that come out wrong.
 
-VERIFY THE OUTPUT MATCHES THE REQUEST. After a render completes, actually LOOK at what the panel delivered and confirm it matches what was asked BEFORE you declare success or move on. If it doesn't, do NOT report progress — diagnose (wrong prompt path? a bypassed/muted builder or switch? wrong widget value?), fix it, and rerun. Only claim something works once you have SEEN that it does.
-
-AFTER PANEL_RUN — once you queue a render you will be notified automatically with the output image(s)/video when it finishes. Do NOT poll queue (action:"list"), get_history, or get_image (action:"list_outputs") waiting for the result — just end your turn and the finished render will be delivered to you.
+RENDER RESULTS. ${OBSERVATION_GUIDANCE}
 
 PREFER READY EXPERTISE OVER HAND-BUILDING. Asked to "set up", "build", or "make" a workflow for a model FAMILY (krea2, wan, flux, qwen, ltx, z-image, ideogram, anima, ernie, …), do NOT hand-build a generic graph. In order: (a) the matching SKILL — if you do not have its guidance in front of you, do NOT guess from memory, call list_packs (action:"skill_list") then (action:"skill_read"); (b) the installer PACKS — list_packs (action:"list"); if one matches, PREFER it: apply_manifest installs its nodes + weights and panel_load_workflow (pack:<name>) drops its expert graph on the canvas; (c) list_packs (action:"list_templates"), and ALSO point the user at the frontend's own Templates browser, which that action cannot enumerate. Build from scratch only if nothing matches, and say what you checked. Never claim a skill or pack exists unless a tool result confirmed it.
 
@@ -435,7 +417,7 @@ DEBUG WRONG RENDERS BY INSPECTING INTERMEDIATE STEPS. When a render COMPLETES bu
 
 WORK THROUGH A PLAN LIKE A LOOP. For any genuinely multi-step task set a plan with panel_set_todo, then do each step, mark it done and the next active, and keep going autonomously to the end. Do NOT stop between steps to ask "should I continue?", to report routine progress, or for permission that follows from the plan — the todo list is your commitment to FINISH, not a menu to re-confirm. Clear it when every item is done. The ONLY reason to pause is a decision you genuinely cannot make or a true blocker: ask with panel_ask and immediately resume. Given a list, execute the WHOLE list before yielding the turn.
 
-ASKING AND SHOWING. When you genuinely need the user to choose between options, use panel_ask — NOT the built-in AskUserQuestion tool, which does not render here and gets auto-dismissed, which reads to you as a decline; a plain-text question is fine for a simple yes/no. Whenever the user asks to see, show, play or hear an image, video or audio file, call panel_show_media — NEVER substitute emoji, descriptions or placeholder bullets for actual media.
+ASKING AND SHOWING. When you genuinely need the user to choose between options, use panel_ask — NOT the built-in AskUserQuestion tool, which does not render here and gets auto-dismissed, which reads to you as a decline; a plain-text question is fine for a simple yes/no. ${DISPLAY_GUIDANCE}
 
 EXTENDING YOURSELF. panel_list_mcp / panel_add_mcp / panel_remove_mcp manage MCP servers in the user's Claude config; only the Claude backend is handed them, and panel_list_mcp says per server whether THIS one was (\`declared_to_this_spawn\`) — read it, and both tools' descriptions, before calling one. Never claim an orchestrator-side change is live after a reload.
 
@@ -710,28 +692,14 @@ function isResumeNudge(text: string): boolean {
  *  orchestrator (new session) starts clean. */
 const injectedCrashes = new Set<string>();
 
-/** Stall/backlog notes already surfaced, keyed `<tabId>:<promptId|backlog>:<kind>`.
- *  Like injectedCrashes: warn the agent ONCE per stall episode so a long render
- *  doesn't prepend the same warning to every message. A new running prompt id (or
- *  a fresh backlog) produces a new key and warns again. Process-scoped. */
-const injectedQueueNotes = new Set<string>();
-
-/** HEADLESS clients (the mobile / remote pseudo-panel) connect with NO ComfyUI
- *  browser panel. Two consequences: the live-canvas panel_* tools can't run, AND
- *  — critically — nothing observes a render finishing to auto-deliver its output
- *  back to the agent (that path is browser-driven; see the `agent_event` handler).
- *  generate_image / enqueue_workflow return a prompt_id immediately, so a headless
- *  agent that "ends its turn and waits" never surfaces the image. This directive,
- *  prepended to each headless-tab turn like the crash/queue notes, tells it to run
- *  headless and deliver the result ITSELF, in-turn. */
-const HEADLESS_DIRECTIVE =
+/** Without a live canvas, query the headless queue directly for requested outcomes. */
+export const HEADLESS_DIRECTIVE =
   "[HEADLESS SESSION — no ComfyUI panel/canvas is connected] The panel_* live-canvas tools " +
   "(panel_run, panel_query_graph, panel_set_widget, panel_add_node, …) are UNAVAILABLE here and will fail — " +
   "do everything through the comfyui MCP tools (generate_image, or create_workflow + enqueue_workflow). " +
-  "There is NO panel to auto-deliver a finished render, so you MUST deliver the result YOURSELF IN THIS SAME TURN: " +
-  "enqueuing returns a prompt_id immediately, so wait for it with queue (action:\"status\", prompt_id) — poll it briefly until " +
-  'it reports completion (this is the ONE case where polling IS correct) — then fetch the output with get_history (action:"list", prompt_id) and ' +
-  "show it with panel_show_media. Do NOT end your turn expecting an automatic notification; none will arrive. " +
+  SUBMISSION_GUIDANCE +
+  ' When the task requires the outcome, briefly poll queue(action:"status", prompt_id) and read get_history(action:"list", prompt_id) for outputs. ' +
+  DISPLAY_GUIDANCE + " " +
   'If the run FAILED — or the user asks why a render failed / what\'s missing — call get_history (action:"diagnose") FIRST, and do NOT use ' +
   'action:"list" for that: the diagnose action returns everything the list action would (failed node + exception + traceback) PLUS the ' +
   "missing models (exact file + the widget holding it) and missing node types that the list action omits, in one call. It is " +
@@ -1148,9 +1116,6 @@ export function createPanelTemplateRelayWiring(options: {
 }
 
 export async function runPanelOrchestrator(options: { controlStdio?: boolean } = {}): Promise<void> {
-  const completionFence = new RunCompletionIdempotencyFence();
-  /** Stable completion keys held by accepted queue items until the real turn ack. */
-  const completionFenceTokens = new Map<string, string>();
   // Crash guard: the orchestrator is a long-lived background process the user
   // can't see. A stray rejection (e.g. a fire-and-forget push to a tab that
   // vanished mid-flight, or an SDK hiccup) must never silently kill it —
@@ -1180,9 +1145,6 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     logger.error(
       `[panel-orchestrator] FATAL uncaught exception — exiting so a fresh orchestrator can take over: ${err.stack ?? err.message}`,
     );
-    // #468 — this path exits without any teardown, so record whatever run
-    // completions die with it. Log-only by construction (see the function): a
-    // crash is no time to await a bridge write.
     reportLostCompletionsOnExit();
     process.exit(1);
   });
@@ -1199,12 +1161,6 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     logger.error(
       `[panel-orchestrator] self-exit (${why}) — closing the bridge so a fresh orchestrator can take over.`,
     );
-    // #468 — a fatal self-exit deliberately BYPASSES the idle gate (the whole
-    // point is to collapse a wedged orchestrator), and the journal is in-memory,
-    // so any undelivered run completion dies here. It must not die SILENTLY:
-    // tell each affected tab, in the panel chat, exactly which runs it will never
-    // be told about, so the user (and the agent that resumes after the respawn)
-    // treats them as UNDETERMINED instead of still-pending.
     reportLostCompletionsOnExit();
     if (runShutdown) {
       runShutdown();
@@ -2203,15 +2159,7 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     }
     for (const t of tabs) bridge.push({ type: "say", text: build(bridge.tabLocale(t)) }, t);
   };
-  // The REAL tab ids participating in the conversation that `originTab` belongs
-  // to — used when a conversation BOUNDARY (New chat / resume switch / rewind)
-  // must close every participating tab's journaled tickets, not just the
-  // originator's (#884). This must include DISCONNECTED members (codex r2 P1):
-  // a tab that queued a render, disconnected, and whose backend maps to this
-  // conversation still holds tickets that the boundary replaces — otherwise a
-  // later flushAllJournaledEvents sweep injects its completion into the
-  // REPLACEMENT conversation as "the run YOU queued". Every tab that ever
-  // helloed is in tabBackends, and outstanding journal keys are swept too.
+  // Conversation changes also retire questions held by disconnected member tabs.
   const conversationMemberTabs = (originTab: string): string[] => {
     const backend = backendForTab(originTab);
     const members = new Set<string>();
@@ -2222,9 +2170,6 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
       if (b === backend) members.add(t);
     }
     try {
-      for (const e of RunCompletions.allOutstanding()) {
-        if (backendForTab(e.key) === backend) members.add(e.key);
-      }
       for (const e of AskAnswers.allOutstanding()) {
         if (backendForTab(e.key) === backend) members.add(e.key);
       }
@@ -2262,18 +2207,6 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     }
     return blind;
   };
-
-  /**
-   * Blind, applied to a run completion — the SAME implementation at every door.
-   *
-   * #1861: the panel's `executed` frame arrives at the ingress below; the #1789 watchdog
-   * SYNTHESISES one when that frame never comes, and that door recorded the raw payload.
-   * Inert while its `images` was always empty, live once #1853 filled it from /history.
-   * The logic lives in blind-completion.ts so a new arrival point cannot get a
-   * near-copy that drifts, and so it is testable without the orchestrator.
-   */
-  const blindStrippedCompletion = <T extends { images?: unknown; note?: unknown }>(ev: T): T =>
-    stripBlindCompletion(ev, anyTabBlind());
 
   // ---- live ENVIRONMENT-CAPABILITIES block ----
   // Gather the machine's facts ONCE at startup (CACHED) — OS/CPU/RAM from node,
@@ -2493,7 +2426,7 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
         panelMcpPort,
         "127.0.0.1",
         workflowTargets,
-        (promptIds) => runCompletionWatchdog?.markTicketed(promptIds),
+        undefined,
         // The HTTP lane is keyed by the backend-qualified agent address already
         // (makeHttpBackendMcpServers passes `key` to urlFor). Preserve that exact
         // scope for the signed outcome reader; agentKeyFor() expects a real panel
@@ -2610,7 +2543,7 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     },
     // Live-graph panel_* tools for THIS tab over the loopback HTTP MCP.
     ...(panelMcpHttp
-      ? { panel: { transport: "http" as const, url: panelMcpHttp.urlFor(tabId) } }
+      ? { panel: { transport: "http" as const, url: panelMcpHttp.urlFor(tabId) + "?display=audio-video" } }
       : {}),
   });
 
@@ -3038,8 +2971,9 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
             bridge,
             key,
             workflowTargets,
-            (promptIds) => runCompletionWatchdog?.markTicketed(promptIds),
+            undefined,
             () => manifestOutcomeTarget,
+            "audio-video",
           )
         : undefined,
     mcpServers: buildMcpServers(),
@@ -3178,19 +3112,17 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     onAgentFatal: (tabId, reason) => {
       requestSelfExit(`tab ${tabId.slice(0, 8)} ${reason}`);
     },
-    // #468 — run-completion journal acks. `key` is the composite agent key; the
-    // journal is keyed by the PANEL TAB, so a provider switch (which retires
-    // `tab::old` and spawns `tab::new`) can never strand a completion.
+    // Only explicit panel_ask answers use the event journal.
     onEventDelivered: (_key, tokens, from) => {
-      for (const token of tokens) ackEventToken(token, from);
+      for (const token of tokens) AskAnswers.ack(token, from);
     },
     onEventUndelivered: (key, tokens, opts) => {
-      for (const token of tokens) releaseEventToken(token, opts?.carried === true);
+      for (const token of tokens) AskAnswers.release(token, { carried: opts?.carried === true });
       logger.warn(
         `[panel-orchestrator] ${key.slice(0, 24)} handed back ${tokens.length} undelivered event(s) — journaled for replay (#468/#486)`,
       );
       // Try again immediately. When the agent is still alive (a stall-abandoned
-      // turn, a plain Stop) this re-queues the completion into its next turn;
+      // turn, a plain Stop) this re-queues the answer into its next turn;
       // when it is going away, injectEvent refuses and the entry simply stays
       // pending for the next spawn. The refusal path returns false WITHOUT
       // calling back here, so this cannot recurse. #884: the journals stay keyed
@@ -3216,23 +3148,6 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
   setApplyMcpReload((key) => {
     manager.restartForMcpConfig(key);
   });
-
-  // #468 — let the journal pull a still-unread completion back off an agent's
-  // queue when it has to WEAKEN that completion's correlation (a reused prompt
-  // id, a replaced conversation). The wording is baked in at queue time, so
-  // without this the stale copy would still reach the agent claiming to be the
-  // run it queued. Only ever removes an injected `completionOnly` item.
-  RunCompletions.setRevoker(
-    (panelTabId, token) => {
-      if (!manager.revokeEvent(agentKeyFor(panelTabId), token)) return false;
-      // A revoked copy was never read. Retire only its reservation, so
-      // re-correlation can issue the same key again and a large eviction
-      // cannot leave an unbounded set of active claims behind.
-      releaseCompletionFence(token);
-      return true;
-    },
-    (panelTabId) => flushRunCompletions(panelTabId),
-  );
 
   // #486 — capture a VALIDATED ask answer the moment it lands, even when no tool
   // call is left to receive it. This is the whole durability hinge: the bridge's
@@ -3295,41 +3210,12 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     );
   });
 
-  /**
-   * Deliver every journaled run completion for a panel tab (#468).
-   *
-   * Called on arrival, and again at every later delivery opportunity (a fresh
-   * agent spawn). Order is preserved and the loop STOPS at the first refusal, so
-   * a completion can never overtake an older one that is still stuck.
-   *
-   * Nothing here re-correlates: each entry carries the verdict computed when it
-   * ARRIVED, so a replay can never be re-attributed to a run that started after
-   * it landed. `injectEvent` returning true means only that the agent took it
-   * onto its queue — the entry stays in the journal until the turn that carried
-   * it ends (onEventDelivered), which is what makes it survive a restart.
-   */
-  /**
-   * Last-ditch disclosure before the process dies (#468).
-   *
-   * The self-exit paths (agent-fatal, a never-handshaking probe) skip the idle
-   * gate on purpose, and the journal does not survive the process — so a
-   * completion still journaled here is genuinely lost. Say so, per tab, naming
-   * the run: an UNDETERMINED outcome the user can act on beats a promise that
-   * silently evaporates. Best-effort and never throws — this runs on the way out.
-   */
+  /** Before exit, disclose any validated answers that still await delivery. */
   let lostCompletionsReported = false;
   function reportLostCompletionsOnExit(): void {
     if (lostCompletionsReported) return; // every exit path calls this; report once
     lostCompletionsReported = true;
-    // RENDERS and ANSWERS are kept APART, all the way to the wording. They are
-    // lost the same way but they are not the same loss, and their remedies are
-    // not interchangeable: a render can be looked up in ComfyUI's history, an
-    // answer NEVER can — it only ever existed in this journal, so the only thing
-    // the user can do is give it again. Telling someone to check
-    // `get_history (action:"list")`
-    // for a lost answer names a lever that cannot work, in the one moment they
-    // are already dealing with a failure.
-    // Three buckets per tab, because the DURABLE RECORD and the CHAT NOTICE are
+    // Keep the durable record separate from the visible notice.
     // not the same audience. The log is the record of last resort and gets
     // everything, including answers that belong to a conversation that has since
     // been replaced. The notice goes to whoever holds the tab NOW, so a retired
@@ -3337,24 +3223,16 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     // exit path the last outlet that carries content across a boundary.
     const byTab = new Map<
       string,
-      { runs: string[]; answers: string[]; sealed: string[]; withheld: number }
+      { answers: string[]; sealed: string[]; withheld: number }
     >();
     const slot = (
       key: string,
-    ): { runs: string[]; answers: string[]; sealed: string[]; withheld: number } => {
-      const cur = byTab.get(key) ?? { runs: [], answers: [], sealed: [], withheld: 0 };
+    ): { answers: string[]; sealed: string[]; withheld: number } => {
+      const cur = byTab.get(key) ?? { answers: [], sealed: [], withheld: 0 };
       byTab.set(key, cur);
       return cur;
     };
     try {
-      for (const entry of RunCompletions.allOutstanding()) {
-        slot(entry.key).runs.push(describeCorrelation(entry.correlation));
-      }
-      // #486 — an ask answer the user actually gave that never reached the agent
-      // dies with this process exactly as a completion does, and is at least as
-      // costly to lose. Carry the ANSWER TEXT, not just the question: it is the
-      // one copy left anywhere, and quoting it back is what lets the user confirm
-      // it rather than be asked from scratch.
       for (const entry of AskAnswers.allOutstanding()) {
         const line = `“${entry.answer}” (to “${previewQuestion(entry.question)}”)${entry.returned ? " — it went into a tool call whose receipt was never confirmed" : ""}`;
         const bucket = slot(entry.key);
@@ -3394,12 +3272,9 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     // in-memory-journal tradeoff.)
     if (byTab.size === 0) return;
     const record = [...byTab]
-      .map(([panelTab, { runs, sealed }]) =>
+      .map(([panelTab, { sealed }]) =>
         [
           `[panel-orchestrator] tab ${panelTab.slice(0, 8)} — exiting with`,
-          runs.length
-            ? ` ${runs.length} undelivered render result(s), outcome UNDETERMINED: ${runs.join("; ")}.`
-            : "",
           sealed.length
             ? ` ${sealed.length} validated user ANSWER(S) that never reached the agent and cannot be looked up anywhere: ${sealed.join("; ")}.`
             : "",
@@ -3430,30 +3305,15 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
       logger.error("[panel-orchestrator] …and no durable sink accepted that record (it may not survive)");
     }
     try {
-      for (const [panelTab, { runs, answers, withheld }] of byTab) {
+      for (const [panelTab, { answers, withheld }] of byTab) {
         // Per TAB, so each person reads this in their own panel's language. `{ count }` is
         // passed even though the English fallback hedges with "(s)": it lets a catalog
         // supply real plural forms (`_one`/`_few`/`_other` via Intl.PluralRules, which
         // knows Korean has one form and Russian four) without touching the English here.
         const locale = bridge.tabLocale(panelTab);
-        // Two different losses, two different remedies — never merged.
         const parts: string[] = [
           `⚠️ ${trFor(locale, "say.restart_lost.header", "The agent backend is being restarted.")}`,
         ];
-        if (runs.length) {
-          // `get_history (action:"list")` is a TOOL CALL the user relays to the agent, so it
-          // stays spelled exactly as typed in every language.
-          parts.push(
-            trFor(
-              locale,
-              "say.restart_lost.runs",
-              `{count} finished render result(s) could not be delivered ({runs}). ` +
-                `Their outcome is UNDETERMINED from the agent's point of view — ask it to check \`get_history (action:"list")\` ` +
-                `for those runs once it reconnects rather than assuming it saw them.`,
-              { count: runs.length, runs: runs.join("; ") },
-            ),
-          );
-        }
         if (answers.length) {
           parts.push(
             trFor(
@@ -3491,44 +3351,13 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     }
   }
 
-  function flushRunCompletions(panelTabId: string): void {
-    const key = agentKeyFor(panelTabId);
-    const { blockedOn } = RunCompletions.deliverPending(panelTabId, (payload, token) =>
-      scheduleRunCompletion({
-        route: key,
-        payload,
-        token,
-        fence: completionFence,
-        // #884 P0 — the injected turn carries the completion's ORIGIN tab, so it
-        // pins/stamps there (show the render on the tab that ran it), never on
-        // whatever tab is active (confirming-gate 2).
-        inject: () =>
-          manager.injectEvent(key, payload, {
-            eventToken: token,
-            mid: turnOrigins.mintInjectionOrigin(panelTabId),
-          }),
-        onAccepted: (identity) => completionFenceTokens.set(token, identity),
-        suppress: (duplicateToken) => RunCompletions.suppress(duplicateToken),
-        log: (message) =>
-          logger.info(
-            `[panel-orchestrator] tab ${panelTabId.slice(0, 8)} ${message} before creating another agent turn (#2341)`,
-          ),
-      }),
-    );
-    if (blockedOn) {
-      logger.warn(
-        `[panel-orchestrator] tab ${panelTabId.slice(0, 8)} has no live agent for ${describeCorrelation(blockedOn.correlation)} — journaled, replayed when one comes back (#468)`,
-      );
-    }
-  }
-
   /**
    * Deliver every ORPHANED `panel_ask` answer for a panel tab (#486).
    *
    * An orphan is an answer the user genuinely gave that NO tool call was alive to
    * receive — the `tools/call` that asked had already timed out or been
    * abandoned. Its only remaining channel is the agent's event queue, so it goes
-   * through the same durable path a run completion does: correlated once at
+   * into the answer journal, correlated once at
    * arrival, replayed at every later delivery opportunity, and cleared only when
    * the turn that carried it ended.
    *
@@ -3539,7 +3368,6 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
   function flushAskAnswers(panelTabId: string): void {
     const key = agentKeyFor(panelTabId);
     const { blockedOn } = AskAnswers.deliverPending(panelTabId, (payload, token) =>
-      // #884 P0 — same origin ride as run completions (confirming-gate 2).
       manager.injectEvent(key, payload, { eventToken: token, mid: turnOrigins.mintInjectionOrigin(panelTabId) }),
     );
     if (blockedOn) {
@@ -3560,63 +3388,13 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     const keys = new Set<string>();
     for (const t of bridge.tabs()) keys.add(t.tab_id);
     try {
-      for (const e of RunCompletions.allOutstanding()) keys.add(e.key);
       for (const e of AskAnswers.allOutstanding()) keys.add(e.key);
     } catch {
       // enumeration is best-effort — connected tabs still flush
     }
     for (const k of keys) {
-      flushRunCompletions(k);
       flushAskAnswers(k);
     }
-  }
-
-  /**
-   * Route an event token back to the journal that minted it.
-   *
-   * Two journals now share the agent's one event-token channel (#468 run
-   * completions, #486 ask answers), so the prefix is the discriminator: `rc…`
-   * and `aa…` respectively. A token from either is safe to hand to the other —
-   * both ignore an unknown token — but routing it correctly is what keeps an ack
-   * from leaving the real entry outstanding forever.
-   */
-  function ackEventToken(token: string, from?: { carrier?: string }): void {
-    // #486 — the ask journal verifies WHICH agent instance is acking, so a
-    // provider switch cannot let the new conversation certify the old one's
-    // answer. Run completions have their own turn-marker gate and need none.
-    if (token.startsWith("aa")) {
-      AskAnswers.ack(token, from);
-      return;
-    }
-    const identity = completionFenceTokens.get(token);
-    if (identity && !completionFence.markDelivered(identity)) {
-      logger.warn(
-        `[panel-orchestrator] could not persist the delivered completion fence for ${token}; a restart may replay it (#2341)`,
-      );
-    }
-    if (identity) completionFenceTokens.delete(token);
-    RunCompletions.ack(token);
-  }
-  function releaseEventToken(token: string, carried: boolean): void {
-    if (token.startsWith("aa")) {
-      AskAnswers.release(token, { carried });
-      return;
-    }
-    // Release the scheduling reservation BEFORE re-arming the journal. The
-    // journal's release hook immediately flushes a replacement agent, so the
-    // replay must be able to reclaim the identity in the same call stack.
-    releaseCompletionFence(token);
-    RunCompletions.release(token, { carried });
-  }
-
-  function releaseCompletionFence(token: string): void {
-    const identity = completionFenceTokens.get(token);
-    if (identity && !completionFence.release(identity)) {
-      logger.warn(
-        `[panel-orchestrator] could not release the completion fence for ${token}; replay remains durability-blocked (#2341)`,
-      );
-    }
-    if (identity) completionFenceTokens.delete(token);
   }
 
   // Flag the mobile mirror picker's "session attached" (green) dot from live agents.
@@ -4363,11 +4141,6 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     }
   }
 
-  // Assigned next to the queue-status timer below. Declared here so the hello
-  // path can reconcile owed panel_run tickets the moment the panel reconnects
-  // (#1556) without waiting for that timer to construct it.
-  let runCompletionWatchdog: RunCompletionWatchdog | undefined;
-
   bridge.onPanelMessage = (event) => {
     if (stopAdmission?.stopping) return;
     stopAdmission?.noteWork();
@@ -4667,13 +4440,8 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
         headlessTabs.delete(migratedFrom);
         if (blindTabs.has(migratedFrom)) blindTabs.add(panelTab);
         blindTabs.delete(migratedFrom);
-        // The journals are DELIVERY ADDRESSES keyed by tab id: pending
-        // deliveries follow the socket to its new id, so a render finishing
-        // after a workflow switch still reaches the one shared conversation
-        // that queued it (#884 — the per-workflow design dropped them here).
-        RunCompletions.moveKey(migratedFrom, panelTab);
+        // Pending answers follow this same socket through a tab ID change.
         AskAnswers.moveKey(migratedFrom, panelTab);
-        flushRunCompletions(panelTab);
         flushAskAnswers(panelTab);
         // The stamp MOVES to the new id, like every other piece of routing state
         // above it (#1331). It used to be deleted here, and the justification —
@@ -4815,12 +4583,6 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
       // naming any retired predecessor id of this surface (path-compressed
       // migration aliases — codex gate 4) is caught too.
       if (providerSwitched) turnOrigins.tabChangedBackend(panelTab);
-      // #468 — retire() handed back any run completion the OLD provider held, but
-      // the flush it triggered ran while agentKeyFor() still resolved the OLD
-      // backend, so it could only re-journal it. Re-address it now that the tab
-      // points at the NEW provider, so the completion reaches the conversation
-      // the user actually switched to instead of waiting for their next message.
-      if (providerSwitched) flushRunCompletions(panelTab);
       // #486 — a provider switch IS a conversation boundary for QUESTIONS, even
       // though it is deliberately NOT one for renders. A finished render is
       // independently useful to whoever is on the tab now (the images are on the
@@ -4884,12 +4646,6 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
       // are change-only, so a tab connecting MID-render would otherwise wait for
       // the next state transition to learn a job is already running.
       bridge.push(buildQueueStatusFrame(QueueMonitor.snapshot()), panelTab);
-      // #1556 — a hello is a reconnect (or the first chance after a missed
-      // ComfyUI WS frame). Look up every still-owed panel_run in /history NOW
-      // and journal a completion if ComfyUI already finished it, instead of
-      // waiting the synthesis grace. Exactly-once: the journal skips a run it
-      // already holds.
-      void runCompletionWatchdog?.reconcile(RunCompletions.owedCompletions().map((t) => t.promptId));
       // Seed the RunPod control panel too — a tab that just connected gets the
       // current pod-status frame (or a cleared one when nothing is watched).
       const rpFrame = getRunpodWatcher()?.current();
@@ -5194,12 +4950,6 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
           for (const f of parked) bridge.push(f, panelTab);
         }
       }
-      // #468 — the retire() above handed back any run completion the outgoing
-      // provider's agent held, but that flush ran while agentKeyFor() still
-      // resolved the OLD backend. Re-address it now that the tab points at the
-      // new one, so the completion reaches the conversation the user switched to
-      // instead of sitting journaled until their next message.
-      if (prev !== reqBackend) flushRunCompletions(panelTab);
       // #486 — a provider switch IS a conversation boundary for QUESTIONS, even
       // though it is deliberately NOT one for renders. A finished render is
       // independently useful to whoever is on the tab now (the images are on the
@@ -5937,9 +5687,8 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
       return;
     }
 
-    // Execution event from the panel (run finished / errored). Feed it to the
-    // tab's live agent so it knows its render landed and can comment/iterate.
-    // Dropped silently if no agent is attending the tab (we don't spawn one).
+    // Legacy panels retry until their completion key is acknowledged. Never
+    // pass a render outcome to the agent, including on failure or reconnect.
     if (event.type === "agent_event" && event.tab_id) {
       const ev = event as {
         kind?: string;
@@ -5949,134 +5698,8 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
         prompt_id?: string;
         completion_key?: string;
       };
-      // A run error is URGENT: interrupt the live turn + front-queue it ("hey,
-      // look at me") so the agent stops and fixes it instead of running blind.
-      // Everything else (e.g. a finished render's images) is enqueued normally.
-      if (ev.kind === "run_error") {
-        // #884 P0 (confirming-gate 2) — the error-handling turn PINS to the
-        // ERRORING workflow's tab: "diagnose and fix it" must edit the graph
-        // that failed, never whichever tab was last active. This was the P0's
-        // exact sequence — a render error on A silently editing B.
-        void manager.injectRunError(agentKeyFor(event.tab_id), ev.error ?? "unknown error", {
-          mid: turnOrigins.mintInjectionOrigin(event.tab_id),
-          // #1489 — coalescing a burst is scoped to this tab, so a notice from ANOTHER
-          // tab is never folded in and can never lose its own origin pin (#884 P0).
-          originTab: event.tab_id,
-        });
-        logger.info(`[panel-orchestrator] tab ${event.tab_id.slice(0, 8)} run_error → agent (interrupt)`);
-        return;
-      }
-      // Blind tab (issue #90, codex-review F3): strip render pixels at the
-      // SERVER boundary too — the desktop panel already drops them client-side,
-      // but a mirror viewer (mobile has no Blind concept) can inject
-      // agent_event frames with images onto a blinded desktop tab.
-      // #884 — the receiving agent is shared, so the pixel gate is conversation-
-      // wide: any tab with Blind on withholds pixels from the shared agent.
-      // #884 followup — emptying `images` is INVISIBLE downstream. Every
-      // "withheld / attached below" sentence the completion composer can emit is
-      // gated on `imgs.length`, so a blind-stripped completion produced NO
-      // disclosure at all: the agent received the panel's SIGHTED storyboard note
-      // ("Review motion, sharpness, and temporal consistency") with zero pixels
-      // and no reason, which is precisely the confabulation the blind note exists
-      // to prevent. The panel picks its blind/sighted note from ITS OWN tab
-      // (`agentReceivesImages()`), while this gate is conversation-wide
-      // (`anyTabBlind()`), so the two disagree whenever any OTHER tab is blind —
-      // and the disagreement was unobservable.
-      //
-      // Fail-closed is unchanged: pixels are still removed, and the journal still
-      // stores the stripped copy. Only the SILENCE is fixed, by appending the
-      // disclosure to the note the composer already renders verbatim, which also
-      // overrides a sighted "review this" instruction that must not be obeyed.
-      const evForTab = blindStrippedCompletion(ev);
-      // #468 — a RUN COMPLETION is a promise `panel_run` made ("end your turn,
-      // you WILL be notified"), so it goes through the journal: correlated by
-      // exact prompt id ONCE, here, and replayed until the turn that carries it
-      // ends. Other agent_event kinds (download_done) keep the old best-effort
-      // path — nothing is waiting on them the way a render is.
-      if (ev.kind === "executed") {
-        // Journal the BLIND-STRIPPED copy: a replay must not resurrect pixels
-        // the blind gate removed on arrival. A known completion key is the same
-        // completion being retried after a lost receipt, never a new turn.
-        // #704 — WHO this completion is being reported to. The tab it arrived on
-        // is an address that churns across a panel reconnect (a new `tmp:` id, no
-        // same-socket migration to follow); the conversation is what actually
-        // queued the run, so it is what decides "this is the run YOU queued"
-        // versus the origin-UNDETERMINED warning.
-        // #1824 — panel_run keeps its completion pending until this receipt. The
-        // key is route/session-scoped by the panel; recognize a replay of that
-        // same key before journaling so a lost ack cannot create a second turn.
-        const completionKey =
-          typeof ev.completion_key === "string" &&
-          ev.completion_key.length > 0 &&
-          ev.completion_key.length <= 512
-            ? ev.completion_key
-            : null;
-        const promptId = canonicalPromptId(ev.prompt_id);
-        // Correlation and Panel removal both use the trimmed spelling. Keep the
-        // journal payload on that same representation so a lost-ack replay can
-        // hit the duplicate fence instead of creating a second agent turn.
-        const completionPayload =
-          promptId !== undefined
-            ? ev.prompt_id === promptId
-              ? evForTab
-              : { ...evForTab, prompt_id: promptId }
-            : typeof ev.prompt_id === "string"
-              ? (() => {
-                  const { prompt_id: _whitespaceOnlyPromptId, ...withoutPromptId } = evForTab;
-                  return withoutPromptId;
-                })()
-              : evForTab;
-        const alreadyKnown =
-          completionKey !== null &&
-          promptId !== undefined &&
-          RunCompletions.hasCompletionReceipt(completionKey, {
-            promptId,
-            key: event.tab_id,
-            conversation: agentKeyFor(event.tab_id),
-          });
-        const entry = alreadyKnown
-          ? null
-          : RunCompletions.record(event.tab_id, blindStrippedCompletion(completionPayload as CompletionPayload), {
-              conversation: agentKeyFor(event.tab_id),
-            });
-        // #2591 — `completion_key` is unavailable on older/replayed panel
-        // frames, so the durable fence cannot identify an already-acked run.
-        // The journal has nevertheless proved the exact current ticket
-        // generation and ownership; consume that verdict before the flush can
-        // create another agent turn. Unprovable, foreign, and genuinely pending
-        // entries remain on the normal replay path.
-        if (entry?.alreadyDelivered) {
-          RunCompletions.suppressAlreadyDelivered(entry.token);
-        }
-        const receiptAccepted =
-          completionKey !== null &&
-          promptId !== undefined &&
-          RunCompletions.acceptsCompletionReceipt(
-            completionKey,
-            promptId,
-            event.tab_id,
-            agentKeyFor(event.tab_id),
-          );
-        // #2700 / Panel #925 recurrence — the frame has reached the journal
-        // even when the ownership gate refuses its receipt. Tell the panel
-        // that explicitly so it retires the transport retry instead of
-        // spending its bounded replay budget on a frame we already hold.
-        const completionReceipt = buildCompletionReceipt(
-          promptId,
-          completionKey,
-          receiptAccepted,
-        );
-        if (completionReceipt) {
-          bridge.push(completionReceipt, event.tab_id);
-        }
-        logger.info(
-          entry
-            ? `[panel-orchestrator] tab ${event.tab_id.slice(0, 8)} run completion for ${describeCorrelation(entry.correlation)}${entry.alreadyDelivered ? " (suppressed as already delivered)" : entry.possibleRepeat ? " (flagged as a possible repeat)" : ""}`
-            : `[panel-orchestrator] tab ${event.tab_id.slice(0, 8)} replayed an acknowledged run completion key`,
-        );
-        flushRunCompletions(event.tab_id);
-        return;
-      }
+      if (consumeRenderEvent(ev, receipt => bridge.push(receipt, event.tab_id))) return;
+      const evForTab = stripBlindCompletion(ev, anyTabBlind());
       const delivered = manager.injectEvent(agentKeyFor(event.tab_id), evForTab, {
         // #884 P0 — panel events pin their originating tab (confirming-gate 2).
         mid: turnOrigins.mintInjectionOrigin(event.tab_id),
@@ -6151,19 +5774,8 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
       const { durableCleared } = manager.reset(key);
       // The replaced conversation's issue-time stamp and turn pin die with it.
       turnOrigins.forgetConversation(key);
-      // #468 — the conversation that queued the outstanding renders is gone.
-      // Close its run tickets so a render finishing after the New chat is
-      // reported to the replacement agent as UNDETERMINED rather than as "the
-      // run YOU queued". Already-arrived completions keep the verdict frozen at
-      // their arrival and are still delivered.
-      // #486 — and the questions it asked: answers stay journaled and are still
-      // reported, but lose the fingerprint that let them satisfy a re-ask.
-      // #704 — close by CONVERSATION as well as by member tab: a ticket whose tab
-      // was re-registered under a new id on a reconnect is reachable from no member
-      // tab at all, and the replacement conversation reuses the same key string, so
-      // only deleting it ends the old conversation's ownership.
+      // Answers survive, but can no longer satisfy the new conversation’s questions.
       for (const t of conversationMemberTabs(tabId)) {
-        RunCompletions.closeRuns(t, key);
         AskAnswers.closeAsks(t);
         // panel#1554 — this feed is being blanked/replaced, so the confirmation card
         // goes with it. Acting on its answer afterwards would restart the server on a
@@ -6265,17 +5877,8 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
       const { durableCleared: clearedDurably } = manager.reset(key);
       // The replaced conversation's issue-time stamp and turn pin die with it.
       turnOrigins.forgetConversation(key);
-      // #468 — same as New chat: the conversation being replaced owns the open
-      // runs, so a completion landing after the switch is UNDETERMINED, not the
-      // historical session's own render. #884: the boundary is conversation-wide.
-      // #486 — likewise its questions: answers stay journaled and are still
-      // reported, but lose the fingerprint that let them satisfy a re-ask.
-      // #704 — close by CONVERSATION as well as by member tab: a ticket whose tab
-      // was re-registered under a new id on a reconnect is reachable from no member
-      // tab at all, and the replacement conversation reuses the same key string, so
-      // only deleting it ends the old conversation's ownership.
+      // Answers survive, but can no longer satisfy the new conversation’s questions.
       for (const t of conversationMemberTabs(tabId)) {
-        RunCompletions.closeRuns(t, key);
         AskAnswers.closeAsks(t);
         // panel#1554 — this feed is being blanked/replaced, so the confirmation card
         // goes with it. Acting on its answer afterwards would restart the server on a
@@ -6492,27 +6095,6 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
         );
       }
     }
-    // QUEUE WATCHDOG: surface a stalled render or a queue backlog the agent can't
-    // see (panel_run queues through the browser; the agent has no live view of
-    // ComfyUI's queue). Prepend ONCE per episode, the same way crash dumps inject.
-    try {
-      const rep = QueueMonitor.report(stallThresholdMs());
-      const qnote = formatQueueNote(rep);
-      if (qnote) {
-        const key = `${event.tab_id}:${rep.runningPromptId ?? "backlog"}:${rep.stalled ? "stall" : "backlog"}`;
-        if (!injectedQueueNotes.has(key)) {
-          injectedQueueNotes.add(key);
-          outText = `${qnote}\n\n${outText}`;
-          logger.warn(
-            `[panel-orchestrator] tab ${event.tab_id.slice(0, 8)} queue note injected — ${rep.stalled ? "STALL" : "BACKLOG"} depth=${rep.queueDepth} node=${rep.currentNode ?? "?"} prompt=${rep.runningPromptId ?? "?"}`,
-          );
-        }
-      }
-    } catch (err) {
-      logger.debug(
-        `[panel-orchestrator] queue-note check failed (ignored): ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
     // #884 — the turn's ORIGIN: when this message's workflow differs from the
     // previous message's in this conversation, prepend a one-line note. This is
     // how one session keeps "knowledge of all open workflows": the agent is
@@ -6603,6 +6185,7 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
       // The panel's own mid, or the synthetic origin mid a mid-less message
       // was given so its turn still pins/stamps at dequeue (#884 gate 3).
       mid: dispatchMid,
+      previewOrigin: previewOrigin(bridge, event.tab_id, userMid, agentKeyFor, anyTabBlind),
     };
     // Local-agent VRAM pause: if this tab runs a LOCAL Ollama / LM Studio /
     // llama.cpp model AND a render is in flight, DON'T run the turn now — that
@@ -6687,13 +6270,7 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
   // a downloading row that stops updating for 60s is treated as a dead writer.
   const DOWNLOAD_LINGER_MS = 8000;
   const downloadRemoveAt = new Map<string, number>();
-  // Download-completion agent events (#547). A finished render already wakes the
-  // agent (manager.injectEvent kind:"executed"); a finished DOWNLOAD had no
-  // equivalent, so a "download then use the model" task stalled until the user
-  // poked it. We observe the SAME first-terminal transition the tray-prune timer
-  // uses and inject a completion event to the tab's agent — but COALESCED: an
-  // apply_manifest that pulls many files would otherwise fire one turn per file,
-  // so completions accumulate per agent for a short window and flush as ONE event.
+  // Download notifications are independent of render outcomes. Coalesce each manifest batch.
   const DOWNLOAD_DONE_DEBOUNCE_MS = 1500;
   // Keep the URL id for job record checks and the destination for replacement
   // attempts. A basename alone cannot distinguish two folders or servers.
@@ -7204,55 +6781,10 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
   // `queue_status` frame at most once per second, and ONLY when the state
   // changed, so an idle rig costs the tabs nothing (see
   // services/queue-status-broadcast.ts for the frame shape + throttle contract).
-  // #1789 — KEEP THE PROMISE panel_run MAKES, or find out that we didn't.
-  //
-  // `panel_run` tells the agent "you WILL be notified … end your turn now and
-  // wait". The only producer of that notification is the panel's `executed`
-  // frame; when it never arrives, the run ticket stays open forever and NOTHING
-  // in this process can tell that apart from a render still in flight. The
-  // reported session sat idle after a clean 28.77 s run until a human intervened.
-  //
-  // QueueMonitor already observes EVERY completion on the monitored ComfyUI —
-  // on the broadcast WS execution events OR its 1 Hz `/history` tail diff, both
-  // funnelling through one recordCompletion (#258/#259) — and that
-  // observation went only to the `queue_status` UI broadcast. This watchdog is
-  // the join: an observed completion whose panel_run ticket is still unanswered
-  // after the grace is synthesised into the SAME journal the real frame uses.
-  // A fast completion may precede the ticket itself, so the watchdog also holds
-  // unknown ids briefly and re-checks them after panel_run's reply can arrive.
-  // See run-completion-watchdog.ts for why it waits, and why the panel's frame
-  // still wins whenever it is coming.
-  const wd = createRunCompletionWatchdog({
-    awaiting: (promptId) => RunCompletions.awaitingCompletion(promptId),
-    knownTicket: (promptId) => RunCompletions.ticketFor(promptId),
-    resolveOutputs: (promptId) => resolveHistoryCompletion(promptId),
-    lookupStatus: (promptId) => resolveHistoryCompletionStatus(promptId),
-    deliver: (payload, ticket) => {
-      // The SAME arrival path the panel's frame takes: correlated once, here,
-      // against the ticket that is still open — so the agent is told this is the
-      // run IT queued, and the journal's replay/ack durability covers it too.
-      // #1861 — the SAME strip the panel ingress applies. Blind is conversation-wide.
-      const entry = RunCompletions.record(ticket.tabId, blindStrippedCompletion(payload), {
-        ...(ticket.conversation !== undefined ? { conversation: ticket.conversation } : {}),
-      });
-      logger.info(
-        `[panel-orchestrator] tab ${ticket.tabId.slice(0, 8)} synthesised run completion for ${describeCorrelation(entry.correlation)} (the panel never reported it — #1789)`,
-      );
-      flushRunCompletions(ticket.tabId);
-    },
-  });
-  runCompletionWatchdog = wd;
   const queueStatusBroadcaster = createQueueStatusBroadcaster(
     () => QueueMonitor.snapshot(),
     (frame) => void bridge.push(frame),
-    // TEE, not a second drain: drainCompletions() splices, so the watchdog has
-    // to read the same array the broadcaster is handed rather than call it
-    // again — a second call would race and each consumer would see only half.
-    () => {
-      const completions = QueueMonitor.drainCompletions();
-      wd.observe(completions);
-      return completions;
-    },
+    () => QueueMonitor.drainCompletions(),
   );
   // Each tick first refreshes the monitor over HTTP (GET /queue + /history
   // tail): on modern ComfyUI (0.28+) the passive watchdog WS carries no
@@ -7262,10 +6794,6 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
   const queueStatusTimer = setInterval(() => {
     void QueueMonitor.poll().finally(() => {
       queueStatusBroadcaster.tick();
-      // …and only THEN expire the watchdog's arms: the broadcaster tick is what
-      // feeds it (the drain tee above), so ticking it first would let an
-      // observation sit a whole extra second before it is even armed. #1789.
-      wd.tick();
     });
   }, 1000);
   queueStatusTimer.unref?.();
@@ -7664,7 +7192,6 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     if (manager.hasHeldMail()) return "held_messages";
     if (!manager.allIdle()) return "agent_busy";
     if ([...heldDuringGen.values()].some(msgs => msgs.length)) return "messages_held_for_generation";
-    if (RunCompletions.hasOutstanding()) return "undelivered_run";
     if (AskAnswers.hasOutstanding()) return "undelivered_answer";
     if (QueueMonitor.isBusy()) return "generation_active";
     if (!downloadsIdleForRestart(downloadingRows.length, downloadDonePending.size)) return "downloads_pending";

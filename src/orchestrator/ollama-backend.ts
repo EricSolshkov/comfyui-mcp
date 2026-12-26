@@ -14,6 +14,8 @@
 //     here over the orchestrator's loopback panel HTTP MCP (live-graph tools)
 import { readResponseBodyBounded } from "../comfyui/bounded-response.js";
 import { inlineImage, INLINE_IMAGE_COUNT, INLINE_IMAGE_LIMIT, ToolImageBatch, type InlineImage } from "./inline-vision.js";
+import { OBSERVATION_GUIDANCE, DISPLAY_GUIDANCE, refreshPullRead } from "./render-observation.js";
+import { imageCall, ToolImageDelivery, type ImageCall } from "./tool-image-preview.js";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -527,7 +529,7 @@ const OLLAMA_PROMPT_RULES = [
   "- Describe a tool before its first call so you use the right parameters. If a call errors, read the error — it includes the expected schema — fix the args and retry.",
   "- To read the user's graph, ALWAYS start with panel_graph_outline (a compact text map) via panel_call_tool. For specifics use panel_query_graph — filter by types/where ('cfg>7'), traverse upstream_of/downstream_of, or read ONE node's exact detail with {ids:[id], fields:'detail'}. Its output is token-bounded, so it can never flood your context.",
   "- To EDIT the graph — add a node (e.g. a LoraLoader after a download), wire slots, set widgets, run — those are PANEL tools too: panel_call_tool with panel_add_node / panel_connect / panel_set_widget / panel_run. Do NOT search the headless list_tools catalog for graph editing; it is not there.",
-  "- To see or show any generated image/video, run the panel_show_media tool via panel_call_tool.",
+  "- " + OBSERVATION_GUIDANCE + " Use panel_call_tool for panel_wait. " + DISPLAY_GUIDANCE,
   "- Workflows with API nodes cost the user PAID credits; local-GPU workflows are free. Ask before anything that might spend credits.",
 ];
 
@@ -655,8 +657,8 @@ function stringField(args: unknown, key: "action" | "search"): string | undefine
   return typeof value === "string" ? value : undefined;
 }
 
-/** Per-turn exact-repeat record: count plus the first dispatch's payload. */
-export type RepeatCallRecord = { count: number; result?: string };
+/** Per-turn exact-repeat guard. Refreshable status reads carry the latest snapshot. */
+export type RepeatCallRecord = { count: number; result?: string; isError?: boolean };
 
 /**
  * #2430 — answer a blocked identical tool call.
@@ -1389,7 +1391,7 @@ export class OllamaBackend implements AgentBackend {
   }
 
   /** Keep image blocks separate from display text and the repeat-call cache. */
-  protected async dispatch(name: string, rawArgs: Record<string, unknown> | string): Promise<ToolReply> {
+  protected async dispatch(name: string, rawArgs: Record<string, unknown> | string, turnSignal = this.turnAbort?.signal): Promise<ToolReply> {
     let args: Record<string, unknown> = {};
     if (typeof rawArgs === "string") {
       try {
@@ -1528,7 +1530,7 @@ export class OllamaBackend implements AgentBackend {
         const res = await this.panel.callTool(
           { name: wanted, arguments: inner as Record<string, unknown> },
           undefined,
-          { timeout: PANEL_TOOL_MCP_TIMEOUT_MS },
+          { timeout: PANEL_TOOL_MCP_TIMEOUT_MS, ...(wanted === "panel_wait" && turnSignal ? { signal: turnSignal } : {}) },
         );
         if (res.isError) {
           logger.warn(`[ollama-backend] panel tool '${wanted}' returned isError: ${textOf(res).slice(0, 300)}`);
@@ -1553,7 +1555,7 @@ export class OllamaBackend implements AgentBackend {
         const res = await this.panel.callTool(
           { name, arguments: unwrapParametersWrapper(args, panelTool.inputSchema) },
           undefined,
-          { timeout: PANEL_TOOL_MCP_TIMEOUT_MS },
+          { timeout: PANEL_TOOL_MCP_TIMEOUT_MS, ...(name === "panel_wait" && turnSignal ? { signal: turnSignal } : {}) },
         );
         return toolReply(res);
       }
@@ -1583,6 +1585,7 @@ export class OllamaBackend implements AgentBackend {
     tools: Array<Record<string, unknown>>,
     signal: AbortSignal,
     onActivity?: () => void,
+    previewDelivery?: ToolImageDelivery,
   ): AsyncGenerator<
     AgentEvent,
     { content: string; toolCalls: OllamaToolCall[]; usage?: Record<string, number>; streamId: string | null }
@@ -1607,13 +1610,15 @@ export class OllamaBackend implements AgentBackend {
       res = yield* sendWithRateLimitRetry(
         () => {
           this.applyBlindGate(messages);
+          const wire = this.api === "openai" ? toOpenAiMessages(messages) : toOllamaMessages(messages);
+          previewDelivery?.capture(messages, wire, this.api === "openai");
           return this.api === "openai"
           ? fetch(`${this.host}/chat/completions`, {
               method: "POST",
               headers: { "content-type": "application/json", ...this.authHeaders() },
               body: JSON.stringify({
                 model,
-                messages: toOpenAiMessages(messages),
+                messages: wire,
                 tools,
                 tool_choice: "auto",
                 stream: true,
@@ -1642,7 +1647,7 @@ export class OllamaBackend implements AgentBackend {
               headers: { "content-type": "application/json" },
               body: JSON.stringify({
                 model,
-                messages: toOllamaMessages(messages),
+                messages: wire,
                 tools,
                 stream: true,
                 // See OllamaBackendDeps.numCtx: omit for our fine-tune so the
@@ -2511,6 +2516,7 @@ export class OllamaBackend implements AgentBackend {
     // A fresh tool screenshot is unproven even when the user's earlier
     // attachment landed. Track the latest batch until a request accepts it.
     let latestMedia = userMsg;
+    let previewDelivery: ToolImageDelivery | undefined;
     let resultEmitted = false;
     // Loop-breaker: small models (especially stock ones) can wedge into
     // re-issuing the SAME tool call verbatim for dozens of rounds (field:
@@ -2573,7 +2579,7 @@ export class OllamaBackend implements AgentBackend {
               : `🧠 This conversation has grown past what ${this.model} can hold at once, so I condensed the oldest tool results to stay inside the window. I kept a short gist of each in place and can pull any of them back in full, so nothing is lost — if I still seem to have forgotten a detail, say it again. Raising \`COMFYUI_MCP_OLLAMA_NUM_CTX\` or starting a fresh chat both buy more room.`,
           };
         }
-        const stream = this.chatStream(this.history, tools, abort.signal, opts.onActivity);
+        const stream = this.chatStream(this.history, tools, abort.signal, opts.onActivity, previewDelivery);
         let content = "";
         let toolCalls: OllamaToolCall[] = [];
         let usage: Record<string, number> | undefined;
@@ -2598,6 +2604,14 @@ export class OllamaBackend implements AgentBackend {
           // from context after you got it".
           for (const m of this.history) {
             if (m.images?.length || m.audios?.length) m.mediaDelivered = true;
+          }
+          // HTTP 200 can still be empty. Keep the receipt until we have evidence of a model response.
+          if (previewDelivery && (streamId || toolCalls.length || usage)) {
+            const {accepted} = previewDelivery;
+            previewDelivery = undefined;
+            if (!abort.signal.aborted && !this.pixelsWithheld()) {
+              for (const event of accepted) yield streamId ? { ...event, streamId } : event;
+            }
           }
         } catch (err) {
           // GRACEFUL IMAGE DEGRADATION: if the request carried inline images
@@ -2766,6 +2780,7 @@ export class OllamaBackend implements AgentBackend {
 
         this.history.push({ role: "assistant", content, tool_calls: toolCalls });
         const toolImages = new ToolImageBatch(imagePayloadBudgetBytes());
+        const previewCalls: ImageCall[] = [];
         const canReceiveImages = !attachmentsStripped && !this.pixelsWithheld();
         for (const [i, tc] of toolCalls.entries()) {
           if (abort.signal.aborted) throw new Error("interrupted");
@@ -2784,9 +2799,11 @@ export class OllamaBackend implements AgentBackend {
             ? (discoveryCounts.set(discoveryKey, (discoveryCounts.get(discoveryKey) ?? 0) + 1),
               discoveryCounts.get(discoveryKey)!)
             : 0;
-          yield { type: "tool_call", name, phase: "start", detail: tc.function?.arguments };
+          const previewCall = imageCall(name, args);
+          yield { type: "tool_call", name, phase: "start", detail: tc.function?.arguments, ...previewCall };
+          const refresh = refreshPullRead(name, args, prior, repeats);
           const reply: ToolReply =
-            repeats >= 2
+            repeats >= 2 && !refresh
               ? blockedRepeatResult(name, prior?.result)
               : discoveryHits >= 4
                 ? {
@@ -2801,10 +2818,9 @@ export class OllamaBackend implements AgentBackend {
                       `Otherwise, tell the user plainly what IS available and ask how they want to proceed. Do not call ${discoveryKey} again.`,
                     isError: true,
                   }
-                : await this.dispatch(name, args);
-          // Keep the first payload on the record so a later identical call
-          // can replay it (#2430). Count always advances so maxRepeats still
-          // trips the loop breaker; the cached text is never overwritten.
+                : await this.dispatch(name, args, abort.signal);
+          // Cache the first reply (#2430), or the latest state of a live read.
+          // Count every attempt so the loop breaker still limits polling.
           const { text, isError } = reply;
           let omitted = reply.imageData?.length ?? 0;
           if (reply.imageData && canReceiveImages && !this.pixelsWithheld()) {
@@ -2812,9 +2828,10 @@ export class OllamaBackend implements AgentBackend {
               if (await toolImages.add(i + 1, data)) omitted--;
             }
           }
-          seenCalls.set(callKey, { count: repeats, result: prior?.result ?? text });
+          seenCalls.set(callKey, !prior || refresh ? { count: repeats, result: text, isError } : { ...prior, count: repeats });
+          if (!isError && previewCall) previewCalls[i] = previewCall;
           opts.onActivity?.();
-          yield { type: "tool_call", name, phase: "end", detail: { isError } };
+          yield { type: "tool_call", name, phase: "end", detail: { isError }, ...previewCall };
           this.history.push({
             role: "tool",
             tool_name: name,
@@ -2831,6 +2848,7 @@ export class OllamaBackend implements AgentBackend {
             images: toolImages.images.map((image) => image.b64),
             imageMimes: toolImages.images.map((image) => image.mime),
           };
+          if (previewCalls.length) previewDelivery = new ToolImageDelivery(latestMedia, toolImages, previewCalls);
           this.history.push(latestMedia);
           this.applyBlindGate(this.history);
           const removed = this.trimImagePayloadToBudget();
