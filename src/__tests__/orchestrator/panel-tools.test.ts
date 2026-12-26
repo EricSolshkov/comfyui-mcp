@@ -1709,7 +1709,7 @@ function textOf(res: ToolResult): string {
     .join("\n");
 }
 
-const QUEUED_NOTE = "notified automatically";
+const QUEUED_NOTE = "Queued only. No automatic notification.";
 
 describe("panel-tools: panel_run verdict is derived from the ComfyUI reply", () => {
   it("#213: a top-level /prompt error (empty node_errors) is a FAILURE, not queued:true", async () => {
@@ -1736,7 +1736,7 @@ describe("panel-tools: panel_run verdict is derived from the ComfyUI reply", () 
     const text = textOf(res);
     expect(text).toContain("Prompt outputs failed validation");
     expect(text).toContain("prompt_outputs_failed_validation");
-    // The success-only anti-poll guidance must NOT be appended to a rejection.
+    // The success-only explicit wait guidance must NOT be appended to a rejection.
     expect(text).not.toContain(QUEUED_NOTE);
   });
 
@@ -1783,7 +1783,7 @@ describe("panel-tools: panel_run verdict is derived from the ComfyUI reply", () 
     // Forwarded unchanged so the (fixed) panel can resolve the root output node.
     expect(calls[0]).toMatchObject({ cmd: "graph_run", to_node_id: 9 });
     expect(res.isError).toBeFalsy();
-    // Accepted -> the anti-poll queued guidance IS appended.
+    // Accepted -> the explicit wait queued guidance IS appended.
     expect(textOf(res)).toContain(QUEUED_NOTE);
   });
 
@@ -1843,7 +1843,7 @@ describe("panel-tools: panel_run verdict is derived from the ComfyUI reply", () 
     expect(text).not.toContain(QUEUED_NOTE);
   });
 
-  it("a genuine queue (queued:true, no errors) still gets the anti-poll note", async () => {
+  it("a genuine queue (queued:true, no errors) still gets the explicit wait note", async () => {
     const reply: ToolResult = {
       content: [
         { type: "text", text: JSON.stringify({ queued: true, batch_count: 1, prompt_id: "p-ok" }) },
@@ -1853,16 +1853,12 @@ describe("panel-tools: panel_run verdict is derived from the ComfyUI reply", () 
     const res = await defByName("panel_run").handler({}, ctx);
     expect(res.isError).toBeFalsy();
     expect(textOf(res)).toContain(QUEUED_NOTE);
-    // #468 — the anti-poll instruction is only safe because the completion can be
-    // correlated back to this exact run; the ticket is what makes that possible.
-    expect(RunCompletions.ticketFor("p-ok")).toBeDefined();
+    expect(textOf(res)).toContain('panel_wait with prompt_ids ["p-ok"]');
+    expect(textOf(res)).not.toContain("notified automatically");
+    expect(RunCompletions.ticketFor("p-ok")).toBeUndefined();
   });
 
-  // #949 — batch_count > 1 makes the panel report `prompt_ids` for EVERY queued
-  // render alongside `prompt_id` for the first. Only the first was ticketed, so
-  // completions 2..N came back as "does NOT match any run you queued … its
-  // origin is UNDETERMINED" — for runs the agent had just queued itself.
-  it("#949: a BATCH tickets every prompt id, not just the first", async () => {
+  it("#949: a BATCH returns every prompt id, not just the first", async () => {
     const reply: ToolResult = {
       content: [
         {
@@ -1880,18 +1876,14 @@ describe("panel-tools: panel_run verdict is derived from the ComfyUI reply", () 
     const res = await defByName("panel_run").handler({ batch_count: 3 }, ctx);
     expect(res.isError).toBeFalsy();
     for (const id of ["p-batch-1", "p-batch-2", "p-batch-3"]) {
-      expect(RunCompletions.ticketFor(id), id).toBeDefined();
-    }
-    // Every one of them is also OURS, so a later backlog warning does not call
-    // the agent's own batch a foreign job (#559).
-    for (const id of ["p-batch-2", "p-batch-3"]) {
+      expect(RunCompletions.ticketFor(id), id).toBeUndefined();
       expect(QueueMonitor.attributeRun(id), id).toBe("mine");
     }
-    // The batch is correlatable, so the anti-poll promise still stands.
+    expect(textOf(res)).toContain('panel_wait with prompt_ids ["p-batch-1","p-batch-2","p-batch-3"]');
     expect(textOf(res)).toContain(QUEUED_NOTE);
   });
 
-  it("#2143: tickets the Panel's known queued_prompt_ids and preserves retry guidance", async () => {
+  it("#2143: attributes the Panel's known queued_prompt_ids and preserves retry guidance", async () => {
     const reply: ToolResult = {
       content: [
         {
@@ -1913,12 +1905,12 @@ describe("panel-tools: panel_run verdict is derived from the ComfyUI reply", () 
     expect(calls).toHaveLength(1);
     expect(textOf(res)).toContain("Check the queue before retrying the unresolved request.");
     for (const id of ["p-known-1", "p-known-2"]) {
-      expect(RunCompletions.ticketFor(id), id).toBeDefined();
+      expect(RunCompletions.ticketFor(id), id).toBeUndefined();
       expect(QueueMonitor.attributeRun(id), id).toBe("mine");
     }
   });
 
-  it("#949: prompt_id repeated inside prompt_ids opens ONE ticket, not two", async () => {
+  it("#949: prompt_id repeated inside prompt_ids is passed to panel_wait only once", async () => {
     const reply: ToolResult = {
       content: [
         {
@@ -1933,11 +1925,8 @@ describe("panel-tools: panel_run verdict is derived from the ComfyUI reply", () 
       ],
     };
     const { ctx } = makeRunCtx(reply);
-    await defByName("panel_run").handler({ batch_count: 2 }, ctx);
-    // One prompt id always means one run — a duplicate must not stack a second
-    // ticket, which openRun would otherwise treat as a re-queue.
-    expect(RunCompletions.ticketFor("p-dup-1")).toBeDefined();
-    expect(RunCompletions.ticketFor("p-dup-2")).toBeDefined();
+    const res = await defByName("panel_run").handler({ batch_count: 2 }, ctx);
+    expect(textOf(res)).toContain('panel_wait with prompt_ids ["p-dup-1","p-dup-2"]');
     expect(acceptedPromptIds({ prompt_id: "p-dup-1", prompt_ids: ["p-dup-1", "p-dup-2"] })).toEqual([
       "p-dup-1",
       "p-dup-2",
@@ -1945,7 +1934,7 @@ describe("panel-tools: panel_run verdict is derived from the ComfyUI reply", () 
   });
 
   it("#949: a malformed prompt_ids does not break the single-id path", async () => {
-    // Junk entries are skipped, not ticketed, and prompt_id still works.
+    // Junk entries are skipped, and prompt_id still works.
     expect(acceptedPromptIds({ prompt_id: "p-a", prompt_ids: [null, 7, "", "  ", "p-b"] })).toEqual([
       "p-a",
       "p-b",
@@ -1964,12 +1953,7 @@ describe("panel-tools: panel_run verdict is derived from the ComfyUI reply", () 
     ).toEqual(["p-first", "p-second", "p-known"]);
   });
 
-  it("#704: the ticket records the CONVERSATION that queued the run, not just the routed tab", async () => {
-    // The tool session is bound to the shared conversation (#884), and the run is
-    // routed to whichever tab is active. The journal needs BOTH: the tab is where
-    // the completion will arrive from, the conversation is who gets to call it its
-    // own — and only the second survives the panel re-registering under a new tab
-    // id, which is what made an agent's own render come back "origin UNDETERMINED".
+  it("routing through a shared tab leaves panel_run independent of the conversation", async () => {
     const reply: ToolResult = {
       content: [
         { type: "text", text: JSON.stringify({ queued: true, batch_count: 1, prompt_id: "p-conv" }) },
@@ -1983,15 +1967,12 @@ describe("panel-tools: panel_run verdict is derived from the ComfyUI reply", () 
     };
     const res = await defByName("panel_run").handler({}, ctx);
     expect(res.isError).toBeFalsy();
-    const ticket = RunCompletions.ticketFor("p-conv");
-    expect(ticket?.tabId).toBe("tmp:active");
-    expect(ticket?.conversation).toBe("orchestrator::claude");
+    expect(RunCompletions.ticketFor("p-conv")).toBeUndefined();
+    expect(textOf(res)).toContain('panel_wait with prompt_ids ["p-conv"]');
+    expect(textOf(res)).not.toContain(ctx.tabId);
   });
 
-  it("#468: a queue with NO prompt id does NOT promise automatic delivery — it says UNDETERMINED", async () => {
-    // The panel forwards ComfyUI's /prompt reply; without a prompt_id there is
-    // nothing to correlate a later completion to, so telling the agent to idle
-    // and wait would park it on a promise the orchestrator cannot keep.
+  it("#468: without a prompt ID the receipt directs the caller to check queue or history", async () => {
     const reply: ToolResult = {
       content: [{ type: "text", text: JSON.stringify({ queued: true, batch_count: 1 }) }],
     };
@@ -2000,8 +1981,8 @@ describe("panel-tools: panel_run verdict is derived from the ComfyUI reply", () 
     expect(res.isError).toBeFalsy();
     const text = textOf(res);
     expect(text).not.toContain(QUEUED_NOTE);
-    expect(text).toContain("UNDETERMINED");
-    expect(text).toContain("get_history");
+    expect(text).toContain("No prompt id returned. Check queue or history before retrying.");
+    expect(text).not.toContain("panel_wait");
   });
 
   it("#2143: queued_unknown with no ids is a normal uncertain receipt, not a failure", async () => {
@@ -7790,20 +7771,15 @@ describe("panel-tools: panel_run scoped-run stamp-race retry (#772)", () => {
       }
     });
 
-    it("refreshes the watchdog dispatch fence for the scoped retry (#2021)", async () => {
+    it("attributes only the accepted scoped retry and returns its prompt ID (#2021)", async () => {
       __panelToolsTestHooks.setRetrySettleMs(0);
       const promptId = "p-2021-retry-fence";
       let dispatches = 0;
-      let retryStarted = false;
-      const now = vi.spyOn(Date, "now").mockImplementation(() => (retryStarted ? 2000 : 1000));
       const ctx: PanelToolCtx = {
         call: async (cmd) => {
           if (cmd.cmd !== "graph_run") return { content: [{ type: "text", text: "{}" }] };
           dispatches += 1;
           if (dispatches === 1) {
-            // The first refusal is the certified-not-queued boundary. Any arm
-            // observed after this point must not be accepted by the retry ticket.
-            retryStarted = true;
             return { content: [{ type: "text", text: JSON.stringify({ error: RACE }) }] };
           }
           return {
@@ -7818,9 +7794,10 @@ describe("panel-tools: panel_run scoped-run stamp-race retry (#772)", () => {
         const res = await defByName("panel_run").handler({ to_node_id: 650 }, ctx);
         expect(res.isError).toBeFalsy();
         expect(dispatches).toBe(2);
-        expect(RunCompletions.ticketFor(promptId)?.dispatchedAt).toBe(2000);
+        expect(textOf(res)).toContain(promptId);
+        expect(QueueMonitor.attributeRun(promptId)).toBe("mine");
+        expect(RunCompletions.ticketFor(promptId)).toBeUndefined();
       } finally {
-        now.mockRestore();
         __panelToolsTestHooks.setRetrySettleMs(0);
       }
     });
@@ -8028,8 +8005,8 @@ describe("panel-tools: panel_run scoped-run stamp-race retry (#772)", () => {
     expect(text).toContain("SaveVideo (node 92)");
     expect(text).toMatch(/Do NOT re-run/);
     // The partial notice must lead the appendices — it changes what to expect
-    // from this run, so it cannot trail behind the anti-poll boilerplate.
-    expect(text.indexOf("[PARTIAL]")).toBeLessThan(text.indexOf("[IMPORTANT]"));
+    // from this run, so it cannot trail behind the explicit wait guidance.
+    expect(text.indexOf("[PARTIAL]")).toBeLessThan(text.indexOf(QUEUED_NOTE));
   });
 
   it("does NOT retry an unparseable reply — unreadable is an unknown, not a clean queue", async () => {

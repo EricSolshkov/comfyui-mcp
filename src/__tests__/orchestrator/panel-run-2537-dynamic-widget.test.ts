@@ -13,6 +13,7 @@ import {
   type PanelToolCtx,
   type ToolResult,
 } from "../../orchestrator/panel-tools.js";
+import { QueueMonitor } from "../../services/queue-monitor.js";
 import { RunCompletions } from "../../orchestrator/run-completion-journal.js";
 
 const DYNAMIC_WIDGET = "Dynamic widget doesn't exist on node";
@@ -92,7 +93,8 @@ describe("panel_run dynamic-widget serializer race (#2537)", () => {
     expect(runs[1]?.to_node_id).toBeUndefined();
     expect(textOf(res)).toMatch(/re-issued once/i);
     expect(textOf(res)).toMatch(/nothing was queued/i);
-    expect(RunCompletions.ticketFor("p-2537")).toBeDefined();
+    expect(QueueMonitor.attributeRun("p-2537")).toBe("mine");
+    expect(RunCompletions.ticketFor("p-2537")).toBeUndefined();
   });
 
   it("re-issues a scoped run the same way — the race is not full-graph-only", async () => {

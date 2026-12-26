@@ -265,7 +265,8 @@ describe("panel_run backpressure note (#559)", () => {
 
     expect(res.isError).not.toBe(true);
     expect(qm.selfQueuedIds.has("p-solo")).toBe(true);
-    expect(text).toContain("notified automatically");
+    expect(text).toContain("panel_wait");
+    expect(text).not.toContain("notified automatically");
   });
 
   it("nothing running → no backpressure note at all", async () => {
@@ -277,7 +278,8 @@ describe("panel_run backpressure note (#559)", () => {
     const text = firstText(res);
 
     expect(text).not.toContain("[QUEUE]");
-    expect(text).toContain("notified automatically"); // the anti-poll note still appended
+    expect(text).toContain("panel_wait");
+    expect(text).not.toContain("notified automatically");
   });
 });
 

@@ -9,6 +9,7 @@ import {
   type PanelToolCtx,
   type ToolResult,
 } from "../../orchestrator/panel-tools.js";
+import { QueueMonitor } from "../../services/queue-monitor.js";
 import { RunCompletions } from "../../orchestrator/run-completion-journal.js";
 import {
   setEnqueueScopedOutputNodeForTests,
@@ -171,7 +172,8 @@ describe("panel_run accepts VHS_VideoCombine as to_node_id from object_info (#25
       output_node: true,
     });
     expect(textOf(res)).toMatch(/p-vhs-retry/);
-    expect(RunCompletions.ticketFor("p-vhs-retry")).toBeDefined();
+    expect(QueueMonitor.attributeRun("p-vhs-retry")).toBe("mine");
+    expect(RunCompletions.ticketFor("p-vhs-retry")).toBeUndefined();
   });
 
   it("falls back to /prompt partial_execution_targets when the panel still refuses", async () => {
@@ -190,7 +192,8 @@ describe("panel_run accepts VHS_VideoCombine as to_node_id from object_info (#25
     expect(enqueued).toEqual([{ targets: ["380"] }]);
     expect(textOf(res)).toMatch(/p-vhs-http/);
     expect(textOf(res)).toMatch(/output_node_source/);
-    expect(RunCompletions.ticketFor("p-vhs-http")).toBeDefined();
+    expect(QueueMonitor.attributeRun("p-vhs-http")).toBe("mine");
+    expect(RunCompletions.ticketFor("p-vhs-http")).toBeUndefined();
   });
 
   it("does not invent a numeric target for a nested node when the panel still refuses", async () => {
@@ -221,7 +224,7 @@ describe("panel_run accepts VHS_VideoCombine as to_node_id from object_info (#25
     expect(enqueued).toEqual([]);
   });
 
-  it("preserves batch_count and tickets every scoped fallback prompt", async () => {
+  it("preserves batch_count and attributes every scoped fallback prompt", async () => {
     const enqueued: Array<{ targets: string[]; batchCount: number }> = [];
     setEnqueueScopedOutputNodeForTests(async (_workflow, targets, batchCount) => {
       enqueued.push({ targets, batchCount });
@@ -240,9 +243,12 @@ describe("panel_run accepts VHS_VideoCombine as to_node_id from object_info (#25
     expect(textOf(res)).toMatch(/p-vhs-batch-1/);
     expect(textOf(res)).toMatch(/p-vhs-batch-2/);
     expect(textOf(res)).toMatch(/p-vhs-batch-3/);
-    expect(RunCompletions.ticketFor("p-vhs-batch-1")).toBeDefined();
-    expect(RunCompletions.ticketFor("p-vhs-batch-2")).toBeDefined();
-    expect(RunCompletions.ticketFor("p-vhs-batch-3")).toBeDefined();
+    expect(QueueMonitor.attributeRun("p-vhs-batch-1")).toBe("mine");
+    expect(RunCompletions.ticketFor("p-vhs-batch-1")).toBeUndefined();
+    expect(QueueMonitor.attributeRun("p-vhs-batch-2")).toBe("mine");
+    expect(RunCompletions.ticketFor("p-vhs-batch-2")).toBeUndefined();
+    expect(QueueMonitor.attributeRun("p-vhs-batch-3")).toBe("mine");
+    expect(RunCompletions.ticketFor("p-vhs-batch-3")).toBeUndefined();
   });
 
   it("fails closed when the panel and serialized workflow identities disagree", async () => {

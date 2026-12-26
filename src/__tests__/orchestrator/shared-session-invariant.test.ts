@@ -124,8 +124,8 @@ describe("sessions are orchestrator-scoped, never workflow-scoped (#884)", () =>
     // …and no bridge-route revocation: the in-flight open's verify probes must
     // keep routing (the other half of #902's failed rebind guard).
     expect(block).not.toContain("revokeTabMigration");
-    // Pending deliveries FOLLOW the socket instead of being dropped.
-    expect(block).toContain("RunCompletions.moveKey(migratedFrom, panelTab)");
+    // Answers follow the socket. Canvas completions have no chat delivery path.
+    expect(block).not.toContain("RunCompletions.");
     expect(block).toContain("AskAnswers.moveKey(migratedFrom, panelTab)");
   });
 
@@ -207,27 +207,20 @@ describe("sessions are orchestrator-scoped, never workflow-scoped (#884)", () =>
     // A cancelled queued message's origin dies with it.
     expect(src).toContain("turnOrigins.cancelMid(mid);");
     // The panel MCP servers bind the backend-QUALIFIED scope address so the
-    // per-conversation stamp is recoverable from the caller id. Keep these
-    // assertions structural: the production calls are intentionally multiline,
-    // and the callback is the join that promotes a fast completion arm when
-    // panel_run opens its journal ticket (#2021).
+    // per-conversation stamp is recoverable. Neither path arms a run callback.
     expect(src).toMatch(
-      /createPanelMcpServer\(\s*bridge,\s*key,\s*workflowTargets,\s*\(promptIds\)\s*=>\s*runCompletionWatchdog\?\.markTicketed\(promptIds\),\s*\(\)\s*=>\s*manifestOutcomeTarget,\s*\)/s,
+      /createPanelMcpServer\(\s*bridge,\s*key,\s*workflowTargets,\s*undefined,\s*\(\)\s*=>\s*manifestOutcomeTarget,\s*"audio-video",\s*\)/s,
     );
     expect(src).toMatch(
-      /startPanelMcpHttpServer\(\s*bridge,\s*panelMcpPort,\s*"127\.0\.0\.1",\s*workflowTargets,\s*\(promptIds\)\s*=>\s*runCompletionWatchdog\?\.markTicketed\(promptIds\),[\s\S]*?\(agentKey\)\s*=>\s*agentKey,\s*\(\)\s*=>\s*manifestOutcomeTarget,\s*\(key\)\s*=>\s*key === sharedKeyFor\("dsh"\) && resolveHttpLaneComfyToolMode\(\) === "compact",\s*\)/s,
+      /startPanelMcpHttpServer\(\s*bridge,\s*panelMcpPort,\s*"127\.0\.0\.1",\s*workflowTargets,\s*undefined,[\s\S]*?\(agentKey\)\s*=>\s*agentKey,\s*\(\)\s*=>\s*manifestOutcomeTarget,\s*\(key\)\s*=>\s*key === sharedKeyFor\("dsh"\) && resolveHttpLaneComfyToolMode\(\) === "compact",\s*\)/s,
     );
-    expect(src.match(/runCompletionWatchdog\?\.markTicketed\(promptIds\)/g) ?? []).toHaveLength(2);
+    expect(src).not.toContain(".markTicketed(");
 
     const panelHttpSrc = readFileSync(
       new URL("../../orchestrator/panel-mcp-http.ts", import.meta.url),
       "utf8",
     );
-    // The trailing lane options (#2311's `inheritsUserMcpServers: false`) are
-    // matched loosely on purpose: what this pin exists to hold is the first four
-    // arguments — the tab-bound ctx built from the backend-QUALIFIED address with
-    // the run-ticket callback. A lane fact appended after them is a different
-    // question, and it has its own pin in inherited-mcp-not-in-session.test.ts.
+    // Both paths build the same tab-bound tool context.
     expect(panelHttpSrc).toMatch(
       /registerPanelTools\(\s*server,\s*makePanelToolCtx\(\s*bridge,\s*tabId,\s*workflowTargets,\s*onRunTicketOpened\s*(?:,[\s\S]*?)?\)\s*,\s*compactForTab\?\.\(tabId\) === true,\s*\)/s,
     );
@@ -239,9 +232,7 @@ describe("sessions are orchestrator-scoped, never workflow-scoped (#884)", () =>
     expect(panelToolsSrc).toMatch(
       /const ctx = makePanelToolCtx\(bridge, tabId, workflowTargets, onRunTicketOpened(?:,[\s\S]*?)?\);/s,
     );
-    expect(panelToolsSrc).toMatch(
-      /if \(ticketedPromptIds\.length\) ctx\.onRunTicketOpened\?\.\(ticketedPromptIds\);/s,
-    );
+    expect(panelToolsSrc).not.toContain("ctx.onRunTicketOpened");
     expect(src).toContain("makeHttpBackendMcpServers(key)");
   });
 
@@ -256,42 +247,21 @@ describe("sessions are orchestrator-scoped, never workflow-scoped (#884)", () =>
     expect(src).toContain("not waking another conversation (#884)");
   });
 
-  it("SOURCE: journal tickets are keyed by the REAL routed tab, never the scope address (codex r3 P1)", () => {
+  it("SOURCE: panel_run receipts and panel_ask answers are scoped by the real tab", () => {
     const tools = readFileSync(
       new URL("../../orchestrator/panel-tools.ts", import.meta.url),
       "utf8",
     );
-    // A scope-keyed ticket can never correlate: the panel reports completions
-    // and answers under the REAL tab id, so the agent's own render would come
-    // back "foreign" and boundary sweeps could never close the ticket.
     expect(tools).toContain("function journalTabFor(ctx: PanelToolCtx): string {");
-    // panel_run's #468 ticket — the tab is captured at DISPATCH time…
-    expect(tools).toContain("const runTicketTab = journalTabFor(ctx);");
-    expect(tools).toContain("tabId: runTicketTab,");
-    // …and panel_ask's #486 ticket (opened before dispatch already).
+    expect(tools).toContain("const receiptTab = journalTabFor(ctx);");
+    expect(tools).toContain("receipt.tabId !== receiptTab");
     expect(tools).toContain("const tabId = journalTabFor(ctx);");
   });
 
-  it("SOURCE: a run ticket also records the CONVERSATION that queued it (#704)", () => {
-    // The routed tab is the run's ADDRESS and it churns — a reconnecting panel
-    // re-registers under a new id, and only a same-socket re-hello leaves a
-    // migration alias to follow — so a by-tab-only ticket made the agent's own
-    // render come back "does NOT match any run you queued … its origin is
-    // UNDETERMINED". The conversation is orchestrator-scoped and does not churn,
-    // so both ends of the journal must speak it: the queue side stamps it, the
-    // arrival side asks with it, and the conversation boundary closes by it.
-    const tools = readFileSync(
-      new URL("../../orchestrator/panel-tools.ts", import.meta.url),
-      "utf8",
-    );
-    expect(tools).toContain("const runTicketConversation = journalConversationFor(ctx);");
-    expect(tools).toContain("conversation: runTicketConversation");
-    const src = indexSrc();
-    expect(src).toContain("conversation: agentKeyFor(event.tab_id),");
-    // Both conversation boundaries (New chat, resume switch) close by conversation
-    // as well as by member tab — a ticket whose tab id churned is in no tab sweep.
-    expect([...src.matchAll(/RunCompletions\.closeRuns\(t, key\)/g)]).toHaveLength(2);
-    expect(src).not.toMatch(/RunCompletions\.closeRuns\(t\)/);
+  it("SOURCE: canvas events and run receipts have no automatic route to a conversation", () => {
+    const tools = readFileSync(new URL("../../orchestrator/panel-tools.ts", import.meta.url), "utf8");
+    expect(tools).not.toContain("RunCompletions.");
+    expect(indexSrc()).not.toContain("RunCompletions.");
   });
 
   it("SOURCE: hello.resume is a last-resort hint — the orchestrator's disk store wins", () => {

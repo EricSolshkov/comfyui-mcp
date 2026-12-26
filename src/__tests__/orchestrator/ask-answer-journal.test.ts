@@ -966,37 +966,12 @@ describe("ask-answer journal — bounds may LABEL, never silently lose (#486)", 
     const block = src.slice(start, src.indexOf("\n      return;", start));
     expect(block, "rewind must retire ask state").toContain("AskAnswers.closeAsks(");
 
-    // A PROVIDER SWITCH is a boundary for questions even though #468 deliberately
-    // re-addresses renders across it: a finished render is useful to whoever is
-    // on the tab now, an answer to a card the new conversation never put up is
-    // not. Both switch paths must retire the asks.
-    // …and it must be GATED on an actual change of provider. A routine
-    // same-provider re-hello or a no-op set_backend retiring live cards is the
-    // over-refusal direction of the same fold: a still-live conversation treated
-    // as replaced, so the user's answer to a card it really did put up comes back
-    // "unattributed".
-    for (const guard of [
-      "if (providerSwitched) flushRunCompletions(panelTab);",
-      "if (prev !== reqBackend) flushRunCompletions(panelTab);",
-    ]) {
-      const at = src.indexOf(guard);
-      expect(at, `provider-switch site not found: ${guard}`).toBeGreaterThan(-1);
-      const cond = guard.slice(0, guard.indexOf(")") + 1); // "if (providerSwitched)"
-      expect(
-        src.slice(at, at + 900),
-        `${guard} must retire ask state, under the same guard`,
-      ).toContain(`${cond} AskAnswers.closeAsks(panelTab)`);
+    // A provider change retires questions. A routine re-hello or a no-op
+    // set_backend must preserve cards in the same conversation.
+    for (const guard of ["providerSwitched", "prev !== reqBackend"]) {
+      expect(src).toContain("if (" + guard + ") AskAnswers.closeAsks(panelTab);");
     }
-    // The unconditional form must not appear at either switch site.
-    for (const guard of [
-      "if (providerSwitched) flushRunCompletions(panelTab);",
-      "if (prev !== reqBackend) flushRunCompletions(panelTab);",
-    ]) {
-      const at = src.indexOf(guard);
-      const window = src.slice(at, at + 900);
-      const unguarded = window.match(/\n\s*AskAnswers\.closeAsks\(panelTab\)/);
-      expect(unguarded, `${guard}: closeAsks must not run when the provider is unchanged`).toBeNull();
-    }
+    expect(src).not.toMatch(/\n\s*AskAnswers\.closeAsks\(panelTab\)/);
 
     // The FATAL-EXIT notice is an outlet like any other: it renders answer text
     // and pushes it to whoever holds the tab, so a retired conversation's pick
@@ -1064,46 +1039,19 @@ describe("ask-answer journal — bounds may LABEL, never silently lose (#486)", 
       /tell it your choice again/,
     );
 
-    // …and every OTHER boundary is defined by where the run journal draws one.
-    // Pairing the two journals structurally is what stops the next boundary from
-    // being added to one and forgotten in the other — which is exactly how a late
-    // answer reached a conversation that never asked the question, twice.
-    const pairs: Array<[RegExp, string, boolean]> = [
-      // The run journal also closes by CONVERSATION (#704 — a ticket whose tab id
-      // churned on a reconnect is in no member-tab sweep), so the site carries an
-      // optional second argument. The PAIRING is still on the tab: that is the
-      // argument both journals share.
-      [/RunCompletions\.closeRuns\((\w+)(?:, \w+)?\)/g, "AskAnswers.closeAsks($1)", true],
-      // #884 removed every forget() site: an unproven workflow transition no
-      // longer purges the journals, because the conversation is orchestrator-
-      // scoped and deliberately CONTINUES across a workflow switch (pending
-      // deliveries follow the socket via moveKey instead). The pairing rule
-      // still stands for any future forget() site — it just may be absent.
-      [/RunCompletions\.forget\((\w+)\)/g, "AskAnswers.forget($1)", false],
-    ];
-    for (const [re, template, required] of pairs) {
-      const found = [...src.matchAll(re)];
-      if (required) {
-        expect(found.length, `no ${re.source} call sites found`).toBeGreaterThan(0);
-      }
-      for (const m of found) {
-        const arg = m[1];
-        const want = template.replace("$1", arg);
-        const near = src.slice(m.index!, m.index! + 900);
-        expect(near, `${m[0]} is not paired with ${want}`).toContain(want);
-      }
+    // These boundaries belong to the question journal. No run journal is
+    // needed to identify the tabs affected by a conversation change.
+    for (const event of ["new_session", "resume_session"]) {
+      const at = src.indexOf('event.type === "' + event + '"');
+      expect(at).toBeGreaterThan(-1);
+      const end = src.indexOf("\n      return;", at);
+      expect(end).toBeGreaterThan(at);
+      expect(src.slice(at, end)).toMatch(/for \(const t of conversationMemberTabs\(tabId\)\) \{\s*AskAnswers\.closeAsks\(t\)/);
     }
-    // …and the #884 boundary-follows-the-socket rule has the same two-journal
-    // pairing obligation: a moveKey in one journal must move the other too.
-    const moved = [...src.matchAll(/RunCompletions\.moveKey\((\w+), (\w+)\)/g)];
-    expect(moved.length, "no RunCompletions.moveKey call sites found").toBeGreaterThan(0);
-    for (const m of moved) {
-      const want = `AskAnswers.moveKey(${m[1]}, ${m[2]})`;
-      expect(
-        src.slice(m.index!, m.index! + 900),
-        `${m[0]} is not paired with ${want}`,
-      ).toContain(want);
-    }
+    const move = src.indexOf("if (migratedFrom && migratedFrom !== panelTab)");
+    expect(move).toBeGreaterThan(-1);
+    expect(src.slice(move, move + 1000)).toMatch(/AskAnswers\.moveKey\(migratedFrom, panelTab\);\s*flushAskAnswers\(panelTab\)/);
+    expect(src).not.toContain("AskAnswers.forget(");
   });
 
   // codex round 7, P1: an answer already QUEUED into an agent carries wording

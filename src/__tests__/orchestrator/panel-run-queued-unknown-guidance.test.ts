@@ -2,7 +2,7 @@
 // queue with `queue (action:"list")`. That tool is not on the live-canvas
 // surface, and the headless ComfyUI route may be unreachable even while the
 // panel is connected. The shipped guidance must name a real next step on THIS
-// surface: wait for an UNDETERMINED completion, do not re-run.
+// surface: explicitly wait on confirmed prompt IDs and avoid duplicates.
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -11,6 +11,7 @@ import {
   type PanelToolCtx,
   type ToolResult,
 } from "../../orchestrator/panel-tools.js";
+import { QueueMonitor } from "../../services/queue-monitor.js";
 import { RunCompletions } from "../../orchestrator/run-completion-journal.js";
 
 /** The Panel/orchestrator phrasing that sent agents to a missing inspector. */
@@ -56,8 +57,8 @@ describe("panel_run queued_unknown guidance stays on this surface (#2438)", () =
   it("the shipped retry_guidance string itself does not name the missing inspector", () => {
     const shipped = __panelRunTestHooks.PANEL_QUEUED_UNKNOWN_RETRY_GUIDANCE;
     expect(shipped).toContain("Do NOT re-run panel_run");
-    expect(shipped).toContain("UNDETERMINED completion");
-    expect(shipped).toContain("no render-queue inspection tool");
+    expect(shipped).toContain("panel_wait");
+    expect(shipped).toContain("No automatic notification");
     expect(shipped).not.toContain(UNFIXED_QUEUE_LIST);
     expect(shipped.toLowerCase()).not.toContain(UNFIXED_QUEUE_ACTION_LIST);
     expect(shipped).not.toContain(UNFIXED_FOLLOW_PANEL);
@@ -118,7 +119,7 @@ describe("panel_run queued_unknown guidance stays on this surface (#2438)", () =
     expect(text).toContain("No second panel_run was dispatched");
   });
 
-  it("partial queued_unknown keeps known ids ticketed and still withholds the inspector", async () => {
+  it("partial queued_unknown attributes known ids and still withholds the inspector", async () => {
     const reply: ToolResult = {
       content: [
         {
@@ -140,12 +141,13 @@ describe("panel_run queued_unknown guidance stays on this surface (#2438)", () =
 
     expect(res.isError).toBeFalsy();
     expect(calls).toHaveLength(1);
-    expect(RunCompletions.ticketFor("p-known-1")).toBeDefined();
+    expect(QueueMonitor.attributeRun("p-known-1")).toBe("mine");
+    expect(RunCompletions.ticketFor("p-known-1")).toBeUndefined();
     expect(text).toContain("p-known-1");
     expect(text).not.toContain(UNFIXED_QUEUE_LIST);
     expect(text.toLowerCase()).not.toContain(UNFIXED_QUEUE_ACTION_LIST);
     expect(text).not.toContain(UNFIXED_FOLLOW_PANEL);
     expect(text).toContain("Do NOT re-run panel_run");
-    expect(text).toContain("UNDETERMINED completion");
+    expect(text).toContain("panel_wait");
   });
 });

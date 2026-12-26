@@ -291,7 +291,7 @@ describe("panel_run id-less queued_unknown fails closed when ComfyUI never got t
     expect(text).not.toContain(UNFIXED_QUEUE_LIST);
   });
 
-  it("partial queued_unknown with known ids is still ticketed, not fail-closed", async () => {
+  it("partial queued_unknown with known ids still attributes known IDs", async () => {
     __panelRunTestHooks.setGotPromptLinesProbe(async () => []);
     qm.state.connected = true;
     const { ctx, calls } = makeRunCtx(
@@ -308,7 +308,8 @@ describe("panel_run id-less queued_unknown fails closed when ComfyUI never got t
 
     expect(calls).toHaveLength(1);
     expect(res.isError).toBeFalsy();
-    expect(RunCompletions.ticketFor("p-known-2521")).toBeDefined();
+    expect(QueueMonitor.attributeRun("p-known-2521")).toBe("mine");
+    expect(RunCompletions.ticketFor("p-known-2521")).toBeUndefined();
     expect(text).toContain("p-known-2521");
     expect(text).toContain("[UNCERTAIN]");
   });

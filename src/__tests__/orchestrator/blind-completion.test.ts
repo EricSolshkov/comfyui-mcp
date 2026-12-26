@@ -1,13 +1,4 @@
-/**
- * #1861 — Blind must fail CLOSED at EVERY door a run completion enters.
- *
- * The panel's own `executed` frame arrives at the orchestrator's agent-event ingress; the
- * #1789 watchdog SYNTHESISES a completion when that frame never comes. The strip lived
- * inline at the first door only, so the second recorded the raw payload. That was inert
- * while its `images` was always empty — and #1853 filled it from `/history`, making the
- * bypass live: Blind ON plus a dropped `executed` frame attached the render's pixels to
- * the agent turn about 45 s later.
- */
+// Blind strips media from remaining agent events. Render outcomes are always consumed at ingress.
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -63,10 +54,7 @@ describe("stripBlindCompletion (#1861)", () => {
   });
 });
 
-describe("#1861 WIRING: both completion doors go through the strip", () => {
-  // A strip that is correct and applied at one door is the bug this fixes. Assert on the
-  // source, because the second door's payload reaches `RunCompletions.record` inside the
-  // orchestrator's construction and no unit test stands that up.
+describe("Blind at the agent event boundary", () => {
   const src = readFileSync(INDEX_TS, "utf8");
 
   it("the pure strip is the only implementation", () => {
@@ -75,19 +63,15 @@ describe("#1861 WIRING: both completion doors go through the strip", () => {
     expect(src).not.toMatch(/Blind mode is ON: \$\{/);
   });
 
-  it("EVERY RunCompletions.record call strips first", () => {
-    const calls = src.match(/RunCompletions\.record\([^)]*/g) ?? [];
-    expect(calls.length).toBeGreaterThanOrEqual(2);
-    for (const call of calls) {
-      expect(
-        /blindStrippedCompletion\(|evForTab/.test(call),
-        `a completion is recorded without the blind strip: ${call}`,
-      ).toBe(true);
-    }
-  });
-
-  it("the ingress and the watchdog both name the strip", () => {
-    expect(src).toMatch(/const evForTab = blindStrippedCompletion\(ev\);/);
-    expect(src).toMatch(/RunCompletions\.record\(ticket\.tabId, blindStrippedCompletion\(payload\)/);
+  it("consumes renders and strips remaining events before handing them to the manager", () => {
+    const ingress = src.indexOf('event.type === "agent_event"');
+    expect(ingress).toBeGreaterThan(-1);
+    const consume = src.indexOf("if (consumeRenderEvent(", ingress);
+    const strip = src.indexOf("const evForTab = stripBlindCompletion(ev, anyTabBlind());", ingress);
+    const send = src.indexOf("manager.injectEvent(agentKeyFor(event.tab_id), evForTab", ingress);
+    expect(consume).toBeGreaterThan(ingress);
+    expect(strip).toBeGreaterThan(consume);
+    expect(send).toBeGreaterThan(strip);
+    expect(src).not.toContain("RunCompletions.record(");
   });
 });

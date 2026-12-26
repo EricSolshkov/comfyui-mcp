@@ -17,7 +17,7 @@
 //
 // The second thing only a real bridge can show is that a recovered run takes the
 // SAME PATH an on-time one takes. The reconcile rebuilds `ctx.call`'s result from
-// the panel's own reply body, so prompt-id ticketing and the anti-poll guidance
+// the panel's own reply body, so exact IDs and explicit wait guidance
 // have to fall out unchanged. A test that asserted only "it says RECOVERED" would
 // pass over a fix that recovered the fact and lost the render.
 
@@ -236,7 +236,8 @@ describe("panel_run reconciles a late graph_run acknowledgement (#1175)", () => 
     expect(res.isError, `expected the exact receipt to recover the run, got: ${text}`).toBeFalsy();
     expect(text).toContain("p-full-late-receipt");
     expect(text).toContain("[RECOVERED]");
-    expect(text).toContain("notified automatically");
+    expect(text).toContain("panel_wait");
+    expect(text).not.toContain("notified automatically");
     expect(panel.rids).toHaveLength(1);
     await panel.receiptSent;
   });
@@ -258,7 +259,8 @@ describe("panel_run reconciles a late graph_run acknowledgement (#1175)", () => 
     // is correlatable, which is the only thing that licenses the idle-and-wait
     // instruction. Recovering the fact while losing the render would still pass a
     // test that only looked for the banner above.
-    expect(text).toContain("notified automatically");
+    expect(text).toContain("panel_wait");
+    expect(text).not.toContain("notified automatically");
     // ONE dispatch. Nothing here re-issues a run, which is the property that
     // makes reconciling safe at all.
     expect(panel.rids).toHaveLength(1);
@@ -394,7 +396,8 @@ describe("panel_run reconciles a graph_run whose tab dropped after queueing (pan
     expect(res.isError, `expected a recovered success, got: ${text}`).toBeFalsy();
     expect(text).toContain("p-poyo-1");
     expect(text).toContain("[RECOVERED]");
-    expect(text).toContain("notified automatically");
+    expect(text).toContain("panel_wait");
+    expect(text).not.toContain("notified automatically");
     expect(rids).toHaveLength(1);
   });
 

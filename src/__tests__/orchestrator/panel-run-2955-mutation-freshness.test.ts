@@ -27,6 +27,7 @@ import {
   type PanelToolCtx,
   type ToolResult,
 } from "../../orchestrator/panel-tools.js";
+import { QueueMonitor } from "../../services/queue-monitor.js";
 import { RunCompletions } from "../../orchestrator/run-completion-journal.js";
 import { WorkflowTargetStore } from "../../services/workflow-target-store.js";
 import { waitFor } from "../helpers/wait-for.js";
@@ -508,7 +509,8 @@ describe("panel_run observes earlier acknowledged mutations before serialization
     expect(runRes.isError, textOf(runRes)).not.toBe(true);
     expect(panel.runs).toHaveLength(1);
     expect(panel.runs[0]?.serialized).toEqual(NEW);
-    expect(RunCompletions.ticketFor("p-2955-1")).toBeDefined();
+    expect(QueueMonitor.attributeRun("p-2955-1")).toBe("mine");
+    expect(RunCompletions.ticketFor("p-2955-1")).toBeUndefined();
   });
 
   it("waits for a write still in its orchestrator-side preflight (frame not yet sent)", async () => {
@@ -1041,7 +1043,8 @@ describe("panel_run retry_of of an outcome-unknown ORIGINAL run while edits are 
     expect(res.isError, textOf(res)).not.toBe(true);
     expect(textOf(res)).toContain("p-2955-1");
     expect(panel.runs, "answered from the retained receipt, not re-sent").toHaveLength(1);
-    expect(RunCompletions.ticketFor("p-2955-1")).toBeDefined();
+    expect(QueueMonitor.attributeRun("p-2955-1")).toBe("mine");
+    expect(RunCompletions.ticketFor("p-2955-1")).toBeUndefined();
   });
 
   it("a prompt-receipt-only original (no reply body) + a pending edit: the retry is refused with the original's token — no new graph_run", async () => {
@@ -1049,9 +1052,10 @@ describe("panel_run retry_of of an outcome-unknown ORIGINAL run while edits are 
     const panel = await connected({ holdRuns: true });
     const { token, ctx } = await uncertainOriginalRun(panel);
     panel.sock.send(JSON.stringify({ type: "run_receipt", run_rid: token, prompt_id: "p-receipt-only" }));
-    // The exact late prompt receipt is reconciled by the bounded handoff (ticket),
+    // The exact late prompt receipt is reconciled by the bounded handoff for queue attribution,
     // but there is no retained reply body for the run.
-    await waitFor(() => expect(RunCompletions.ticketFor("p-receipt-only")).toBeDefined());
+    await waitFor(() => expect(QueueMonitor.attributeRun("p-receipt-only")).toBe("mine"));
+    expect(RunCompletions.ticketFor("p-receipt-only")).toBeUndefined();
     expect(bridge.peekLateMutation(token)).toBeUndefined();
 
     const write = setWidget(ctx, SAVE_NODE, "filename_prefix", NEW.filename_prefix);

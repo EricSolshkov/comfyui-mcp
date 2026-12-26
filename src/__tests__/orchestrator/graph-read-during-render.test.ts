@@ -749,7 +749,8 @@ describe("panel_run treats a post-queue disconnect as queued when the prompt is 
     expect(text).toContain("p-poyo-queued");
     expect(text).toContain("[RECOVERED]");
     expect(text).toMatch(/queued:true|"queued":\s*true/);
-    expect(text).toContain("notified automatically");
+    expect(text).toContain("panel_wait");
+    expect(text).not.toContain("notified automatically");
     expect(text).toMatch(/Do NOT re-run/i);
   });
 

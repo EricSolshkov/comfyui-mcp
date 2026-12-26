@@ -1,6 +1,6 @@
 // panel#1728 — a normal Panel queued_unknown reply can arrive before the
 // scoped /prompt request has exposed its prompt id. The MCP consumer must use
-// the existing bounded queue receipt path, then open the ordinary journal ticket.
+// the bounded queue receipt path, attributing the job without scheduling a chat turn.
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -64,7 +64,7 @@ afterEach(() => {
 });
 
 describe("panel_run late prompt reconciliation (#1728)", () => {
-  it("turns an id-less queued_unknown receipt into one ticket without redispatch", async () => {
+  it("recovers an id-less queued_unknown without redispatch or a ticket", async () => {
     let calls = 0;
     let receiptTaken = false;
     const completionKey = JSON.stringify(["panel-1728", "orchestrator::claude", "prompt-1728", "generation-a"]);
@@ -121,34 +121,10 @@ describe("panel_run late prompt reconciliation (#1728)", () => {
     expect(res.isError).toBeFalsy();
     expect(text).toMatch(/"prompt_id"\s*:\s*"prompt-1728"/);
     expect(text).toContain("[RECOVERED]");
-    expect(text).toContain("completion ticket");
-    expect(RunCompletions.ticketFor("prompt-1728")).toMatchObject({
-      promptId: "prompt-1728",
-      completionKey,
-    });
+    expect(text).toContain("panel_wait");
+    expect(QueueMonitor.attributeRun("prompt-1728")).toBe("mine");
+    expect(RunCompletions.ticketFor("prompt-1728")).toBeUndefined();
     expect(receiptTaken).toBe(true);
-
-    // The real journal path now correlates the later bridge executed frame to
-    // the ticket, and its pending coalescer keeps duplicate frames to one entry.
-    const ticket = RunCompletions.ticketFor("prompt-1728");
-    const first = RunCompletions.record(
-      "panel-1728",
-      { kind: "executed", prompt_id: "prompt-1728", images: [{ filename: "out.png" }] },
-      ticket?.conversation === undefined ? undefined : { conversation: ticket.conversation },
-    );
-    const second = RunCompletions.record(
-      "panel-1728",
-      { kind: "executed", prompt_id: "prompt-1728", images: [{ filename: "out.png" }] },
-      ticket?.conversation === undefined ? undefined : { conversation: ticket.conversation },
-    );
-    expect(first.correlation.status).toBe("matched");
-    expect(second.correlation.status).toBe("matched");
-    const frames: unknown[] = [];
-    RunCompletions.deliverPending("panel-1728", (payload) => {
-      frames.push(payload);
-      return true;
-    });
-    expect(frames).toHaveLength(1);
   });
 
   it("does not infer a full-graph queued_unknown result from a queue observation", async () => {
@@ -173,11 +149,12 @@ describe("panel_run late prompt reconciliation (#1728)", () => {
     const res = await panelRun().handler({}, ctx);
 
     expect(res.isError).toBeFalsy();
-    expect(textOf(res)).toContain("no completion ticket can be opened");
+    expect(textOf(res)).toContain("panel_wait needs an exact prompt id");
+    expect(QueueMonitor.attributeRun("prompt-full-foreign")).not.toBe("mine");
     expect(RunCompletions.ticketFor("prompt-full-foreign")).toBeUndefined();
   });
 
-  it("does not reopen a normal-reply ticket when its exact receipt arrives later", async () => {
+  it("keeps a normal reply and its later exact receipt out of the journal", async () => {
     let handoff: ((receipt: { runRid: string; tabId: string; promptIds: string[] }) => void) | null = null;
     let receipt: { runRid: string; tabId: string; promptIds: string[] } | undefined;
     const bridge = {
@@ -209,9 +186,8 @@ describe("panel_run late prompt reconciliation (#1728)", () => {
     };
 
     await panelRun().handler({ to_node_id: 38 }, ctx);
-    const ticketBeforeReceipt = RunCompletions.ticketFor("prompt-normal-late-1728");
-    expect(ticketBeforeReceipt?.reused).toBeUndefined();
-    const seqBeforeReceipt = ticketBeforeReceipt?.seq;
+    expect(QueueMonitor.attributeRun("prompt-normal-late-1728")).toBe("mine");
+    expect(RunCompletions.ticketFor("prompt-normal-late-1728")).toBeUndefined();
 
     receipt = {
       runRid: "run-rid-normal-late-1728",
@@ -220,28 +196,11 @@ describe("panel_run late prompt reconciliation (#1728)", () => {
     };
     handoff?.(receipt);
 
-    const ticketAfterReceipt = RunCompletions.ticketFor("prompt-normal-late-1728");
-    expect(ticketAfterReceipt?.seq).toBe(seqBeforeReceipt);
-    expect(ticketAfterReceipt?.reused).toBeUndefined();
-    RunCompletions.record(
-      "panel-normal-late-1728",
-      { kind: "executed", prompt_id: "prompt-normal-late-1728" },
-      undefined,
-    );
-    RunCompletions.record(
-      "panel-normal-late-1728",
-      { kind: "executed", prompt_id: "prompt-normal-late-1728" },
-      undefined,
-    );
-    const frames: unknown[] = [];
-    RunCompletions.deliverPending("panel-normal-late-1728", (payload) => {
-      frames.push(payload);
-      return true;
-    });
-    expect(frames).toHaveLength(1);
+    expect(QueueMonitor.attributeRun("prompt-normal-late-1728")).toBe("mine");
+    expect(RunCompletions.ticketFor("prompt-normal-late-1728")).toBeUndefined();
   });
 
-  it("does not reopen a QueueMonitor fallback ticket when its exact receipt arrives later", async () => {
+  it("keeps a QueueMonitor fallback and its later exact receipt out of the journal", async () => {
     let handoff: ((receipt: { runRid: string; tabId: string; promptIds: string[] }) => void) | null = null;
     let receipt: { runRid: string; tabId: string; promptIds: string[] } | undefined;
     const bridge = {
@@ -274,9 +233,8 @@ describe("panel_run late prompt reconciliation (#1728)", () => {
     };
 
     await panelRun().handler({ to_node_id: 38 }, ctx);
-    const ticketBeforeReceipt = RunCompletions.ticketFor("prompt-queue-fallback-1728");
-    expect(ticketBeforeReceipt?.reused).toBeUndefined();
-    const seqBeforeReceipt = ticketBeforeReceipt?.seq;
+    expect(QueueMonitor.attributeRun("prompt-queue-fallback-1728")).toBe("mine");
+    expect(RunCompletions.ticketFor("prompt-queue-fallback-1728")).toBeUndefined();
 
     receipt = {
       runRid: "run-rid-queue-fallback-1728",
@@ -285,25 +243,8 @@ describe("panel_run late prompt reconciliation (#1728)", () => {
     };
     handoff?.(receipt);
 
-    const ticketAfterReceipt = RunCompletions.ticketFor("prompt-queue-fallback-1728");
-    expect(ticketAfterReceipt?.seq).toBe(seqBeforeReceipt);
-    expect(ticketAfterReceipt?.reused).toBeUndefined();
-    RunCompletions.record(
-      "panel-queue-fallback-1728",
-      { kind: "executed", prompt_id: "prompt-queue-fallback-1728" },
-      undefined,
-    );
-    RunCompletions.record(
-      "panel-queue-fallback-1728",
-      { kind: "executed", prompt_id: "prompt-queue-fallback-1728" },
-      undefined,
-    );
-    const frames: unknown[] = [];
-    RunCompletions.deliverPending("panel-queue-fallback-1728", (payload) => {
-      frames.push(payload);
-      return true;
-    });
-    expect(frames).toHaveLength(1);
+    expect(QueueMonitor.attributeRun("prompt-queue-fallback-1728")).toBe("mine");
+    expect(RunCompletions.ticketFor("prompt-queue-fallback-1728")).toBeUndefined();
   });
 
   it("waits for the complete exact batch before falling back to the first queue prompt", async () => {
@@ -363,21 +304,12 @@ describe("panel_run late prompt reconciliation (#1728)", () => {
     expect(textOf(res)).toContain('"prompt_ids"');
     expect(textOf(res)).toContain("exact captured prompt");
     for (const promptId of allPromptIds) {
-      expect(RunCompletions.ticketFor(promptId)?.promptId).toBe(promptId);
-      const ticket = RunCompletions.ticketFor(promptId);
-      RunCompletions.record("panel-batch-1728", { kind: "executed", prompt_id: promptId }, undefined);
-      RunCompletions.record("panel-batch-1728", { kind: "executed", prompt_id: promptId }, undefined);
-      expect(ticket).toBeDefined();
+      expect(QueueMonitor.attributeRun(promptId)).toBe("mine");
+      expect(RunCompletions.ticketFor(promptId)).toBeUndefined();
     }
-    const frames: unknown[] = [];
-    RunCompletions.deliverPending("panel-batch-1728", (payload) => {
-      frames.push(payload);
-      return true;
-    });
-    expect(frames).toHaveLength(3);
   });
 
-  it("opens the exact ticket when a receipt arrives after the reconcile grace", async () => {
+  it("attributes a receipt that arrives after the reconcile grace to the queue only", async () => {
     __panelToolsTestHooks.setRunLateAckGraceMs(25);
     let calls = 0;
     let handoff: ((receipt: { runRid: string; tabId: string; promptIds: string[] }) => void) | null = null;
@@ -416,28 +348,20 @@ describe("panel_run late prompt reconciliation (#1728)", () => {
 
     const res = await panelRun().handler({ to_node_id: 38 }, ctx);
     expect(calls).toBe(1);
-    expect(RunCompletions.ticketFor("prompt-after-grace")).toBeUndefined();
+    expect(QueueMonitor.attributeRun("prompt-after-grace")).not.toBe("mine");
     receipt = { runRid: "run-rid-late-1728", tabId: "panel-late-1728", promptIds: ["prompt-after-grace"] };
     handoff?.(receipt);
 
-    const ticket = RunCompletions.ticketFor("prompt-after-grace");
-    expect(ticket?.promptId).toBe("prompt-after-grace");
-    RunCompletions.record("panel-late-1728", { kind: "executed", prompt_id: "prompt-after-grace" }, undefined);
-    RunCompletions.record("panel-late-1728", { kind: "executed", prompt_id: "prompt-after-grace" }, undefined);
-    const frames: unknown[] = [];
-    RunCompletions.deliverPending("panel-late-1728", (payload) => {
-      frames.push(payload);
-      return true;
-    });
-    expect(frames).toHaveLength(1);
+    expect(QueueMonitor.attributeRun("prompt-after-grace")).toBe("mine");
+    expect(RunCompletions.ticketFor("prompt-after-grace")).toBeUndefined();
     // Idle observed queue + unread logs fail closed as not queued (#2521). The
-    // beyond-grace receipt still tickets; the handler result is that closed
+    // beyond-grace receipt still marks the duplicate guard, without changing that
     // verdict, not a claim that /prompt left the panel.
     expect(res.isError).toBe(true);
     expect(textOf(res)).not.toContain("already left the panel");
   });
 
-  it("registers a timeout handoff before returning so a beyond-grace receipt still tickets", async () => {
+  it("installs the timeout handoff before returning for beyond-grace receipts", async () => {
     __panelToolsTestHooks.setRunLateAckGraceMs(25);
     let handoff: ((receipt: { runRid: string; tabId: string; promptIds: string[] }) => void) | null = null;
     let receipt: { runRid: string; tabId: string; promptIds: string[] } | undefined;
@@ -477,7 +401,7 @@ describe("panel_run late prompt reconciliation (#1728)", () => {
     const res = await panelRun().handler({ to_node_id: 38 }, ctx);
     expect(res.isError).toBe(true);
     expect(handoff).toBeTypeOf("function", "the timeout must install the bounded late owner before returning");
-    expect(RunCompletions.ticketFor("prompt-after-timeout-1728")).toBeUndefined();
+    expect(QueueMonitor.attributeRun("prompt-after-timeout-1728")).not.toBe("mine");
 
     receipt = {
       runRid: "run-rid-timeout-1728",
@@ -486,25 +410,8 @@ describe("panel_run late prompt reconciliation (#1728)", () => {
     };
     handoff?.(receipt);
 
-    expect(RunCompletions.ticketFor("prompt-after-timeout-1728")?.promptId).toBe(
-      "prompt-after-timeout-1728",
-    );
-    RunCompletions.record(
-      "panel-timeout-1728",
-      { kind: "executed", prompt_id: "prompt-after-timeout-1728" },
-      undefined,
-    );
-    RunCompletions.record(
-      "panel-timeout-1728",
-      { kind: "executed", prompt_id: "prompt-after-timeout-1728" },
-      undefined,
-    );
-    const frames: unknown[] = [];
-    RunCompletions.deliverPending("panel-timeout-1728", (payload) => {
-      frames.push(payload);
-      return true;
-    });
-    expect(frames).toHaveLength(1);
+    expect(QueueMonitor.attributeRun("prompt-after-timeout-1728")).toBe("mine");
+    expect(RunCompletions.ticketFor("prompt-after-timeout-1728")).toBeUndefined();
   });
 
   it("registers a transport handoff when ctx.call throws before returning", async () => {
@@ -544,24 +451,7 @@ describe("panel_run late prompt reconciliation (#1728)", () => {
       promptIds: ["prompt-after-disconnect-1728"],
     };
     handoff?.(receipt);
-    expect(RunCompletions.ticketFor("prompt-after-disconnect-1728")?.promptId).toBe(
-      "prompt-after-disconnect-1728",
-    );
-    RunCompletions.record(
-      "panel-disconnect-1728",
-      { kind: "executed", prompt_id: "prompt-after-disconnect-1728" },
-      undefined,
-    );
-    RunCompletions.record(
-      "panel-disconnect-1728",
-      { kind: "executed", prompt_id: "prompt-after-disconnect-1728" },
-      undefined,
-    );
-    const frames: unknown[] = [];
-    RunCompletions.deliverPending("panel-disconnect-1728", (payload) => {
-      frames.push(payload);
-      return true;
-    });
-    expect(frames).toHaveLength(1);
+    expect(QueueMonitor.attributeRun("prompt-after-disconnect-1728")).toBe("mine");
+    expect(RunCompletions.ticketFor("prompt-after-disconnect-1728")).toBeUndefined();
   });
 });

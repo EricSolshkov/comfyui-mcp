@@ -264,20 +264,13 @@ describe("…and UNDETERMINED still fires when it should (#1327)", () => {
   });
 });
 
-describe("WIRING: the claim depends on a revoker the orchestrator actually installs", () => {
-  it("index.ts gives setRevoker BOTH a revoke and a reflush", async () => {
-    // `stillUnread` can only pull an entry back if production installed the revoker,
-    // and `reissueClaimed` can only re-deliver it if production installed the REFLUSH.
-    // Drop either argument and the fix goes dormant with every unit test still green —
-    // which is the exact failure mode #1618 shipped with.
+describe("queued notifications in the orchestrator", () => {
+  it("keeps revocation and replay for questions only", async () => {
     const { readFile } = await import("node:fs/promises");
     const src = await readFile(new URL("../../orchestrator/index.ts", import.meta.url), "utf-8");
-
-    const at = src.indexOf("RunCompletions.setRevoker(");
-    expect(at).toBeGreaterThan(-1);
-    const call = src.slice(at, src.indexOf("\n  );", at));
-    expect(call).toContain("manager.revokeEvent(");
-    expect(call).toMatch(/if \(!manager\.revokeEvent\(.*\)\) return false;[\s\S]*releaseCompletionFence\(token\);/);
-    expect(call).toContain("flushRunCompletions(");
+    expect(src).not.toMatch(/RunCompletions\.setRevoker|flushRunCompletions/);
+    expect(src).toContain("AskAnswers.setRevoker(");
+    expect(src).toContain("manager.revokeEvent(agentKeyFor(panelTabId), token)");
+    expect(src).toContain("AskAnswers.setFlusher(");
   });
 });

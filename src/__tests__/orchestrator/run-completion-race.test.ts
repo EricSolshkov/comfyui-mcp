@@ -295,43 +295,22 @@ describe("the recurrence: a refused offer is not a verdict anyone was told (#132
   });
 });
 
-describe("WIRING: the orchestrator offers a completion the moment it arrives (#1327)", () => {
-  it("record() is followed by flushRunCompletions() on the executed path", async () => {
-    // This is what makes the refused offer above a PRODUCTION ordering rather than a
-    // hypothesis. If the flush ever moves after the ticket is opened, the recurrence
-    // test would still pass while testing a sequence that no longer happens.
+describe("legacy panel completion ingress", () => {
+  it("acknowledges the originating tab and returns before any injection or interrupt", async () => {
     const { readFile } = await import("node:fs/promises");
     const src = await readFile(new URL("../../orchestrator/index.ts", import.meta.url), "utf-8");
-
-    const record = src.indexOf("RunCompletions.record(event.tab_id");
-    expect(record).toBeGreaterThan(-1);
-    const flush = src.indexOf("flushRunCompletions(event.tab_id)", record);
-    expect(flush).toBeGreaterThan(record);
-    // …and nothing opens a ticket in between — the whole point is that there is none.
-    expect(src.slice(record, flush)).not.toContain("openRun");
-  });
-
-  it("#2700: the executed ingress sends a negative receipt when ownership rejects the key", async () => {
-    const { readFile } = await import("node:fs/promises");
-    const src = (await readFile(new URL("../../orchestrator/index.ts", import.meta.url), "utf-8"))
-      .replace(/\r\n/g, "\n");
-    const branchAt = src.indexOf('if (ev.kind === "executed") {');
-    expect(branchAt).toBeGreaterThan(-1);
-    const branchEnd = src.indexOf("return;", branchAt);
-    expect(branchEnd).toBeGreaterThan(branchAt);
-    const branch = src.slice(branchAt, branchEnd);
-
-    expect(branch).toContain("const completionReceipt = buildCompletionReceipt(");
-    expect(branch).toContain("receiptAccepted,");
-    expect(branch).toContain("bridge.push(completionReceipt, event.tab_id)");
+    const ingress = src.indexOf('if (event.type === "agent_event" && event.tab_id)');
+    expect(ingress).toBeGreaterThan(-1);
+    const end = src.indexOf("return;", ingress);
+    expect(end).toBeGreaterThan(ingress);
+    const branch = src.slice(ingress, end);
+    expect(branch).toContain("if (consumeRenderEvent(ev, receipt => bridge.push(receipt, event.tab_id)))");
+    expect(branch).not.toMatch(/RunCompletions|manager\.|turnOrigins\./);
   });
 });
 
 describe("WIRING: panel_run stamps the dispatch time before dispatching (#1327)", () => {
-  it("captures it BEFORE ctx.call, and passes it to openRun", async () => {
-    // Order is the entire fix. Stamping it after the call would put the timestamp
-    // after the completion arrived, and the entry would fail the `arrivedAt >=
-    // dispatchedAt` test it exists to pass — the bug, with extra code.
+  it("captures it BEFORE ctx.call and uses it to check uncertain submissions", async () => {
     const { readFile } = await import("node:fs/promises");
     const src = await readFile(new URL("../../orchestrator/panel-tools.ts", import.meta.url), "utf-8");
 
@@ -339,6 +318,7 @@ describe("WIRING: panel_run stamps the dispatch time before dispatching (#1327)"
     const call = src.indexOf("res = await ctx.call(runCmd", stamp);
     expect(stamp).toBeGreaterThan(-1);
     expect(call).toBeGreaterThan(stamp); // stamped first
-    expect(src).toContain("dispatchedAt: runDispatchedAt,");
+    expect(src.slice(call)).toMatch(/observeQueuedUnknownReach\(\{\s*dispatchedAt: runDispatchedAt,/);
+    expect(src).not.toContain("RunCompletions.openRun(");
   });
 });

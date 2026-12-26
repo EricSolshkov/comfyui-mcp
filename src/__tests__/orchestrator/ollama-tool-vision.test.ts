@@ -105,7 +105,7 @@ function driver(api: "ollama" | "openai", options: {
 
 for (const api of ["ollama", "openai"] as const) {
   describe(api + " tool vision", () => {
-    it("finishes all tool pairs before a single ordered batch, with no base64 in events or the transcript", async () => {
+    it("keeps base64 out of public events and transcripts after a single ordered batch", async () => {
       const { run, sent, panelTool, comfyTool } = driver(api, { calls: [capture, headless] });
       const events = await run();
       expect(events.at(-1)).toMatchObject({ type: "result", ok: true });
@@ -126,7 +126,11 @@ for (const api of ["ollama", "openai"] as const) {
       }
       const files = readdirSync(dir);
       expect(files.length).toBeGreaterThan(0);
-      for (const text of [JSON.stringify(events), ...files.map((file) => readFileSync(join(dir, file), "utf8"))]) {
+      const previews = events.filter(e => e.type === "tool_image_accepted");
+      expect(previews).toHaveLength(1);
+      expect(previews[0].images).toEqual([{ index: 0, mime: "image/webp", b64: WEBP_B64 }]);
+      const publicEvents = events.filter(e => e.type !== "tool_image_accepted");
+      for (const text of [JSON.stringify(publicEvents), ...files.map((file) => readFileSync(join(dir, file), "utf8"))]) {
         expect(text).not.toContain(JPEG_B64);
         expect(text).not.toContain(WEBP_B64);
       }

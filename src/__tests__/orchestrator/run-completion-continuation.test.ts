@@ -478,18 +478,12 @@ describe("#2591 production completion reconnect dedupe", () => {
   });
 });
 
-describe("#2591 production ingress wiring", () => {
-  it("consumes the journal verdict before the reconnect flush", async () => {
+describe("production reconnect", () => {
+  it("cannot enqueue or replay a render when a panel reconnects", async () => {
     const { readFile } = await import("node:fs/promises");
     const source = await readFile(new URL("../../orchestrator/index.ts", import.meta.url), "utf-8");
-    const record = source.indexOf("RunCompletions.record(event.tab_id");
-    const consume = source.indexOf("RunCompletions.suppressAlreadyDelivered(entry.token)", record);
-    const flush = source.indexOf("flushRunCompletions(event.tab_id)", record);
-
-    expect(record).toBeGreaterThan(-1);
-    expect(consume).toBeGreaterThan(record);
-    expect(source.slice(record, consume)).toContain("entry?.alreadyDelivered");
-    expect(flush).toBeGreaterThan(consume);
+    expect(source).not.toMatch(/RunCompletions\.|flushRunCompletions\(/);
+    expect(source).toContain("flushAskAnswers(panelTab)");
   });
 });
 
@@ -1166,42 +1160,10 @@ describe("run completion across automatic goal continuation (#468)", () => {
     expect(backend.turnImages[1]).toEqual([]);
   });
 
-  it("#1516: the bound sits on the route a real panel completion travels", async () => {
-    // makeHarness MIRRORS index.ts. A mirror can show the bound works; it can
-    // never show the orchestrator still uses the route it mirrors — and a bound
-    // helper nothing calls is this repo's recurring failure mode. Pin the hops
-    // that carry a panel `agent_event` into the bounded method:
-    //   agent_event kind:"executed" → flushRunCompletions
-    //   flushRunCompletions         → manager.injectEvent → PanelAgent.injectEvent
+  it("#1516: legacy direct injection still bounds attachments even though the bridge no longer injects them", async () => {
     const { readFile } = await import("node:fs/promises");
-    // Normalise line endings FIRST. A Windows checkout stores these files CRLF,
-    // so an end-of-block marker written `\n  }\n` finds nothing here and matches
-    // on CI — the test would then be green on Linux and red on the platform this
-    // project is developed on.
     const read = async (rel: string) =>
       (await readFile(new URL(rel, import.meta.url), "utf-8")).replace(/\r\n/g, "\n");
-    const orchestrator = await read("../../orchestrator/index.ts");
-    // Every slice below is bounded by an index that must EXIST — an unfound
-    // marker returns -1, and a slice to -1 hands `toContain` most of the file,
-    // which would make this whole test pass while measuring nothing. That is not
-    // hypothetical: it is what the first version of this test did.
-    const branchAt = orchestrator.indexOf('if (ev.kind === "executed") {');
-    expect(branchAt).toBeGreaterThan(-1);
-    const branchEnd = orchestrator.indexOf("return;", branchAt);
-    expect(branchEnd).toBeGreaterThan(branchAt);
-    const executedBranch = orchestrator.slice(branchAt, branchEnd);
-    expect(executedBranch).toContain("flushRunCompletions(event.tab_id)");
-
-    const flushAt = orchestrator.indexOf("function flushRunCompletions(");
-    expect(flushAt).toBeGreaterThan(-1);
-    const flushEnd = orchestrator.indexOf("\n  }\n", flushAt);
-    expect(flushEnd).toBeGreaterThan(flushAt);
-    const flushBody = orchestrator.slice(flushAt, flushEnd);
-    expect(flushBody).toContain("manager.injectEvent(");
-
-    // …and the method they land in is the one that applies the bound: the
-    // attachment is built from the BOUNDED list, so no later edit can re-widen
-    // it by reaching past `attachedImgs`.
     const agent = await read("../../orchestrator/panel-agent.ts");
     const injectAt = agent.indexOf("\n  injectEvent(");
     expect(injectAt).toBeGreaterThan(-1);
